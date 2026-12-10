@@ -1,0 +1,23 @@
+// Only the bundled Kotlin server sets the environment marker. Gradle also checks the current build's import flag.
+if (System.getenv('ZEDROID_KOTLIN_IMPORT') != '1' ||
+    gradle.startParameter.systemPropertiesArgs['com.jetbrains.ls.imports.gradle'] != 'true') return
+
+gradle.beforeProject { project ->
+    ['com.android.application', 'com.android.library', 'com.android.dynamic-feature'].each { pluginId ->
+        project.pluginManager.withPlugin(pluginId) {
+            def android = project.extensions.findByName('androidComponents')
+            if (android == null) return
+            android.onVariants(android.selector().all()) { variant ->
+                if (!variant.hasProperty('androidTest') || variant.androidTest == null) return
+                // LSP-2546: keep device-test directories lazy so Gradle schedules their producers before model collection.
+                def sources = variant.androidTest.sources
+                def directories = ['java', 'kotlin', 'resources'].findResults { kind ->
+                    sources.hasProperty(kind) ? sources."${kind}"?.all : null
+                }
+                project.tasks.matching { it.name == 'prepareKotlinIdeaImport' }.configureEach { prepare ->
+                    prepare.inputs.files(directories)
+                }
+            }
+        }
+    }
+}

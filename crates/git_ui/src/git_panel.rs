@@ -1299,6 +1299,7 @@ fn repository_display_name(
 }
 
 pub struct GitPanel {
+    tool_rail_layout: Entity<Option<workspace::ToolRailLayout>>,
     pub(crate) active_repository: Option<Entity<Repository>>,
     pub(crate) commit_editor: Entity<Editor>,
     commit_editor_layout: CommitEditorLayout,
@@ -1800,6 +1801,7 @@ impl GitPanel {
                 local_committer_task: None,
                 commit_template: None,
                 context_menu: None,
+                tool_rail_layout: workspace.tool_rail_layout.clone(),
                 workspace: workspace.weak_handle(),
                 modal_open: false,
                 entry_count: 0,
@@ -10417,7 +10419,11 @@ impl Panel for GitPanel {
     }
 
     fn position(&self, _: &Window, cx: &App) -> DockPosition {
-        GitPanelSettings::get_global(cx).dock
+        self.tool_rail_layout
+            .read(cx)
+            .as_ref()
+            .and_then(|layout| layout.panel_position(Self::persistent_name()))
+            .unwrap_or_else(|| GitPanelSettings::get_global(cx).dock)
     }
 
     fn position_is_valid(&self, position: DockPosition) -> bool {
@@ -10431,6 +10437,9 @@ impl Panel for GitPanel {
     }
 
     fn default_size(&self, _: &Window, cx: &App) -> Pixels {
+        if let Some(layout) = self.tool_rail_layout.read(cx) {
+            return layout.initial_left_width;
+        }
         GitPanelSettings::get_global(cx).default_width
     }
 

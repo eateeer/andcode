@@ -1,0 +1,33 @@
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g clip-path="url(#clip0_4737_66694)">
+<g filter="url(#filter0_f_4737_66694)">
+<path d="M29.25 16C29.25 23.3178 23.3178 29.25 16 29.25C8.68223 29.25 2.75 23.3178 2.75 16C2.75 8.68223 8.68223 2.75 16 2.75C23.3178 2.75 29.25 8.68223 29.25 16Z" stroke-width="1.5" stroke="black" stroke-opacity="0.9"/>
+</g>
+<g filter="url(#filter1_f_4737_66694)">
+<path d="M26.75 16C26.75 21.9371 21.9371 26.75 16 26.75C10.0629 26.75 5.25 21.9371 5.25 16C5.25 10.0629 10.0629 5.25 16 5.25C21.9371 5.25 26.75 10.0629 26.75 16Z" stroke-width="1.5" stroke="black" stroke-opacity="0.75"/>
+</g>
+<g filter="url(#filter2_f_4737_66694)">
+<path d="M28 16C28 22.6274 22.6274 28 16 28C9.37258 28 4 22.6274 4 16C4 9.37258 9.37258 4 16 4C22.6274 4 28 9.37258 28 16Z" stroke-width="2" stroke="white"/>
+</g>
+</g>
+<defs>
+<filter id="filter0_f_4737_66694" x="0" y="0" width="32" height="32" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"/>
+<feGaussianBlur stdDeviation="1" result="effect1_foregroundBlur_4737_66694"/>
+</filter>
+<filter id="filter1_f_4737_66694" x="2" y="2" width="28" height="28" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"/>
+<feGaussianBlur stdDeviation="1.25" result="effect1_foregroundBlur_4737_66694"/>
+</filter>
+<filter id="filter2_f_4737_66694" x="2.6" y="2.6" width="26.8" height="26.8" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"/>
+<feGaussianBlur stdDeviation="0.2" result="effect1_foregroundBlur_4737_66694"/>
+</filter>
+<clipPath id="clip0_4737_66694">
+<rect width="32" height="32" fill="white"/>
+</clipPath>
+</defs>
+</svg>

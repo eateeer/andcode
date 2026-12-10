@@ -901,6 +901,16 @@ impl PickerDelegate for CallHierarchyDelegate {
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
+                .when(file_icons::studio::active(cx), |row| {
+                    let file = call.item.buffer.read(cx).file();
+                    let path =
+                        file.map_or(std::path::Path::new(""), |file| file.path().as_std_path());
+                    row.start_slot(Icon::from_path(file_icons::studio::symbol_icon(
+                        lsp_to_symbol_kind(call.item.kind),
+                        path,
+                        cx,
+                    )))
+                })
                 .child(
                     v_flex()
                         .text_ui(cx)

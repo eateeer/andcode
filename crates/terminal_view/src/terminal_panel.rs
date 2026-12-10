@@ -12,8 +12,8 @@ use db::kvp::KeyValueStore;
 use futures::{channel::oneshot, future::join_all};
 use gpui::{
     Action, Anchor, App, AsyncApp, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, ParentElement, Pixels, Render, Styled, Task, TaskExt, WeakEntity,
-    Window, actions,
+    Focusable, FontWeight, IntoElement, ParentElement, Pixels, Render, Styled, Task, TaskExt,
+    WeakEntity, Window, actions,
 };
 use itertools::Itertools;
 use project::{Fs, Project};
@@ -75,6 +75,7 @@ pub fn init(cx: &mut App) {
 }
 
 pub struct TerminalPanel {
+    tool_rail_layout: Entity<Option<workspace::ToolRailLayout>>,
     pub(crate) active_pane: Entity<Pane>,
     pub(crate) center: PaneGroup,
     focus_handle: FocusHandle,
@@ -99,6 +100,7 @@ impl TerminalPanel {
             active_pane: pane,
             focus_handle: cx.focus_handle(),
             fs: workspace.app_state().fs.clone(),
+            tool_rail_layout: workspace.tool_rail_layout.clone(),
             workspace: workspace.weak_handle(),
             pending_serialization: Task::ready(None),
             pending_terminals_to_add: 0,
@@ -125,8 +127,15 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) {
         let assistant_enabled = self.assistant_enabled;
+        let layout = self.tool_rail_layout.clone();
         terminal_pane.update(cx, |pane, cx| {
             pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
+                let heading = layout.read(cx).as_ref().map(|_| {
+                    h_flex()
+                        .px_3()
+                        .child(Label::new("Terminal").weight(FontWeight::SEMIBOLD))
+                        .into_any_element()
+                });
                 let split_context = pane
                     .active_item()
                     .and_then(|item| item.downcast::<TerminalView>())
@@ -139,7 +148,7 @@ impl TerminalPanel {
                     && !pane.context_menu_focused(window, cx)
                     && !has_focused_rename_editor
                 {
-                    return (None, None);
+                    return (heading, None);
                 }
                 let focus_handle = pane.focus_handle(cx);
                 let right_children = h_flex()
@@ -221,7 +230,7 @@ impl TerminalPanel {
                     })
                     .into_any_element()
                     .into();
-                (None, right_children)
+                (heading, right_children)
             });
         });
     }
@@ -1692,7 +1701,11 @@ impl Panel for TerminalPanel {
     }
 
     fn position(&self, _window: &Window, cx: &App) -> DockPosition {
-        TerminalSettings::get_global(cx).dock.into()
+        self.tool_rail_layout
+            .read(cx)
+            .as_ref()
+            .and_then(|layout| layout.panel_position(Self::persistent_name()))
+            .unwrap_or_else(|| TerminalSettings::get_global(cx).dock.into())
     }
 
     fn position_is_valid(&self, _: DockPosition) -> bool {

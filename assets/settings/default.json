@@ -14,11 +14,11 @@
   // - "light": Use the theme indicated by the "light" field
   // - "dark": Use the theme indicated by the "dark" field
   "theme": {
-    "mode": "system",
-    "light": "One Light",
-    "dark": "One Dark",
+    "mode": "light",
+    "light": "Studio Light",
+    "dark": "Studio Dark",
   },
-  "icon_theme": "Zed (Default)",
+  "icon_theme": "Android Studio",
   // The name of a base set of key bindings to use.
   // This setting can take the following values:
   //
@@ -31,11 +31,11 @@
   // 7. "Emacs"
   // 8. "Cursor"
   // 9. "None"
-  "base_keymap": "Zed",
+  "base_keymap": "JetBrains",
   // The name of a font to use for rendering text in the editor
   // ".ZedMono" currently aliases to Lilex
   // but this may change in the future.
-  "buffer_font_family": ".ZedMono",
+  "buffer_font_family": "JetBrains Mono",
   // Set the buffer text's font fallbacks, this will be merged with
   // the platform's default fallbacks.
   "buffer_font_fallbacks": null,
@@ -45,7 +45,7 @@
     // "calt": false
   },
   // The default font size for text in the editor
-  "buffer_font_size": 15,
+  "buffer_font_size": 13,
   // The weight of the editor font in standard CSS units from 100 to 900.
   "buffer_font_weight": 400,
   // Set the buffer's line height.
@@ -58,12 +58,12 @@
   //         "buffer_line_height": {
   //           "custom": 2
   //         },
-  "buffer_line_height": "comfortable",
+  "buffer_line_height": "standard",
   // The name of a font to use for rendering text in the UI
   // You can set this to ".SystemUIFont" to use the system font
   // ".ZedSans" currently aliases to "IBM Plex Sans", but this may
   // change in the future
-  "ui_font_family": ".ZedSans",
+  "ui_font_family": "Inter",
   // Set the UI's font fallbacks, this will be merged with the platform's
   // default font fallbacks.
   "ui_font_fallbacks": null,
@@ -75,7 +75,7 @@
   // The weight of the UI font in standard CSS units from 100 to 900.
   "ui_font_weight": 400,
   // The default font size for text in the UI
-  "ui_font_size": 16,
+  "ui_font_size": 14,
   // The font family for agent responses in the agent panel. Falls back to the UI font family if unset.
   "agent_ui_font_family": null,
   // The default font size for agent responses in the agent panel. Falls back to the UI font size if unset.
@@ -458,7 +458,7 @@
   //      "code_lens": "on",
   // 3. Display code lenses in the code action menu.
   //      "code_lens": "menu",
-  "code_lens": "off",
+  "code_lens": "on",
   // What to do when go to definition yields no results.
   //
   // 1. Do nothing: `none`
@@ -478,9 +478,9 @@
   // result always opens directly. Individual actions can override this with
   // their `open_results_in` argument.
   //
-  // 1. Open the results in a multibuffer: `multi_buffer` (default)
-  // 2. Open the results in a filterable picker: `picker`
-  "lsp_results_location": "multi_buffer",
+  // 1. Open the results in a multibuffer: `multi_buffer`
+  // 2. Open the results in a filterable picker: `picker` (default)
+  "lsp_results_location": "picker",
   // Which level to use to filter out diagnostics displayed in the editor.
   //
   // Affects the editor rendering only, and does not interrupt
@@ -603,7 +603,7 @@
   // Toolbar related settings
   "toolbar": {
     // Whether to show breadcrumbs.
-    "breadcrumbs": true,
+    "breadcrumbs": false,
     // Whether to show quick action buttons.
     "quick_actions": true,
     // Whether to show the Selections menu in the editor toolbar.
@@ -909,11 +909,11 @@
     //   "chevron"
     // 3. A disclosure chevron followed by a folder icon, with no chevron on empty folders in local projects:
     //   "both"
-    "folder_indicator": "icon",
+    "folder_indicator": "both",
     // Whether to show the git status in the project panel.
     "git_status": true,
     // Amount of indentation for nested items.
-    "indent_size": 20,
+    "indent_size": 18,
     // Whether to reveal it in the project panel automatically,
     // when a corresponding project entry becomes active.
     // Gitignored entries are never auto revealed.
@@ -922,7 +922,7 @@
     "starts_open": true,
     // Whether to fold directories automatically and show compact folders
     // (e.g. "a/b/c" ) when a directory has only one subdirectory inside.
-    "auto_fold_dirs": true,
+    "auto_fold_dirs": false,
     // Whether to show folder names with bold text in the project panel.
     "bold_folder_labels": false,
     // Scrollbar-related settings
@@ -956,7 +956,7 @@
     //    "all"
     "show_diagnostics": "all",
     // Whether to stick parent directories at top of the project panel.
-    "sticky_scroll": true,
+    "sticky_scroll": false,
     // Settings related to indent guides in the project panel.
     "indent_guides": {
       // When to show indent guides in the project panel.
@@ -966,7 +966,7 @@
       //    "always"
       // 2. Never show indent guides:
       //    "never"
-      "show": "always",
+      "show": "never",
     },
     // Sort order for entries in the project panel.
     // This setting can take three values:
@@ -1506,7 +1506,7 @@
     // Whether or not to show the tab bar in the editor
     "show": true,
     // Whether or not to show the navigation history buttons.
-    "show_nav_history_buttons": true,
+    "show_nav_history_buttons": false,
     // Whether or not to show the tab bar buttons.
     "show_tab_bar_buttons": true,
     // Whether or not to show pinned tabs in a separate row.
@@ -1529,7 +1529,7 @@
     // One of: ["right", "left"]
     "close_position": "right",
     // Whether to show the file icon for a tab.
-    "file_icons": false,
+    "file_icons": true,
     // Controls the appearance behavior of the tab's close button.
     //
     // 1. Show it just upon hovering the tab. (default)
@@ -2418,6 +2418,8 @@
   // and change the value to `false`.
   "auto_install_extensions": {
     "html": true,
+    "java": true,
+    "kotlin": true,
   },
   // Whether to suggest installing extensions based on the files you open.
   "suggest_extensions": true,
@@ -2569,6 +2571,12 @@
     },
     "HTML+ERB": {
       "language_servers": ["herb", "!ruby-lsp", "..."],
+    },
+    "Gradle": {
+      "language_servers": ["!gradle-language-server", "..."],
+    },
+    "Gradle KTS": {
+      "language_servers": ["!gradle-language-server", "..."],
     },
     "Java": {
       "prettier": {

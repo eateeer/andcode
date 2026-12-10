@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Stage macOS language resources beside a dev binary or in Contents/Resources."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("resources", type=Path)
+parser.add_argument("architecture", choices=["aarch64", "x86_64"])
+args = parser.parse_args()
+
+kotlin_version = "271.3588.0"
+suffix, kotlin_digest = {
+    "aarch64": ("-aarch64", "db72f02b4a70936133d66ffbe7540bbed1da3740ab4822dc6684edd04e51b296"),
+    "x86_64": ("", "75685e727b7bb0adcc9d17d9a955d108e4bf6e6c19a6ec838d97315da50cb85a"),
+}[args.architecture]
+destination = args.resources.resolve() / "android-languages" / "v1"
+cache = Path(os.environ.get("ZEDROID_LANGUAGE_CACHE", "target/android-language-downloads"))
+cache.mkdir(parents=True, exist_ok=True)
+destination.parent.mkdir(parents=True, exist_ok=True)
+
+
+def checksum(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def archive(url, digest):
+    cached = cache / digest
+    if cached.is_file() and checksum(cached) == digest:
+        return cached
+    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+        download = Path(temporary) / "download"
+        subprocess.run(["curl", "--fail", "--location", "--retry", "3",
+                        "--output", str(download), url], check=True)
+        if checksum(download) != digest:
+            raise SystemExit(f"Checksum mismatch for {url}")
+        download.replace(cached)
+    return cached
+
+
+if destination.is_dir():
+    if (destination / "architecture").read_text() != args.architecture:
+        raise SystemExit(f"Existing language bundle has a different architecture: {destination}")
+    print(destination)
+    raise SystemExit(0)
+
+with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
+    stage = Path(temporary) / "pack"
+    stage.mkdir()
+    for name, version, digest in [
+        ("kotlin", "0.3.5", "d451de24134d63f9acb2c11410b739841b698b493bd725f69b749cc08501370a"),
+        ("java", "6.8.30", "1e151ef8f28ac0e656a66c9a7845196cb44e2ba9eb0373219dac5ced5da0b47b"),
+    ]:
+        shutil.copyfile(archive(f"https://api.zed.dev/extensions/{name}/{version}/download", digest),
+                        stage / f"{name}.tar.gz")
+
+    kotlin = archive(f"https://download.jetbrains.com/language-server/kotlin-server/{kotlin_version}/"
+                     f"kotlin-server-{kotlin_version}{suffix}.sit", kotlin_digest)
+    subprocess.run(["unzip", "-q", str(kotlin.resolve()), "-d", str(stage)], check=True)
+    (stage / f"kotlin-server-{kotlin_version}").rename(stage / "kotlin")
+
+    jdtls = archive("https://download.eclipse.org/jdtls/milestones/1.64.0/"
+                    "jdt-language-server-1.64.0-202612071418.tar.gz",
+                    "3621cbc4649c676873676bfde8bcf07bf3ed08da19e04bd98ab8aff5debdf6fd")
+    (stage / "jdtls").mkdir()
+    subprocess.run(["tar", "-xzf", str(jdtls.resolve()), "-C", str(stage / "jdtls")], check=True)
+    for executable in ["kotlin/bin/intellij-server", "kotlin/jbr/Contents/Home/bin/java", "jdtls/bin/jdtls"]:
+        if not os.access(stage / executable, os.X_OK):
+            raise SystemExit(f"Missing language tool: {executable}")
+    (stage / "architecture").write_text(args.architecture)
+    try:
+        stage.rename(destination)
+    except OSError:
+        if not destination.is_dir() or (destination / "architecture").read_text() != args.architecture:
+            raise
+print(destination)

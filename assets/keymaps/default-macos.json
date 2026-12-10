@@ -640,6 +640,13 @@
     },
   },
   {
+    "context": "Editor && mode == full && (extension == kt || extension == kts || extension == java || extension == groovy || extension == gradle)",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-b": "editor::GoToDefinition",
+    },
+  },
+  {
     "context": "Editor && extension == md",
     "use_key_equivalents": true,
     "bindings": {

@@ -885,29 +885,39 @@ impl ExtensionStore {
             });
 
             cx.background_spawn(async move {
-                let mut response = http_client
-                    .get(url.as_ref(), Default::default(), true)
-                    .await
-                    .context("downloading extension")?;
+                let tar_gz_bytes = if url.scheme() == "file" {
+                    let local_archive = url
+                        .to_file_path()
+                        .map_err(|()| anyhow!("invalid bundled extension path: {url}"))?;
+                    fs.load_bytes(&local_archive).await.with_context(|| {
+                        format!("reading bundled extension {}", local_archive.display())
+                    })?
+                } else {
+                    let mut response = http_client
+                        .get(url.as_ref(), Default::default(), true)
+                        .await
+                        .context("downloading extension")?;
 
-                let content_length = response
-                    .headers()
-                    .get(http_client::http::header::CONTENT_LENGTH)
-                    .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
+                    let content_length = response
+                        .headers()
+                        .get(http_client::http::header::CONTENT_LENGTH)
+                        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
 
-                let mut body = BufReader::new(response.body_mut());
-                let mut tar_gz_bytes = Vec::new();
-                body.read_to_end(&mut tar_gz_bytes).await?;
+                    let mut body = BufReader::new(response.body_mut());
+                    let mut bytes = Vec::new();
+                    body.read_to_end(&mut bytes).await?;
 
-                if let Some(content_length) = content_length {
-                    let actual_len = tar_gz_bytes.len();
-                    if content_length != actual_len {
-                        bail!(
-                            "downloaded extension size {actual_len} \
-                        does not match content length {content_length}"
-                        );
+                    if let Some(content_length) = content_length {
+                        let actual_len = bytes.len();
+                        if content_length != actual_len {
+                            bail!(
+                                "downloaded extension size {actual_len} \
+                            does not match content length {content_length}"
+                            );
+                        }
                     }
-                }
+                    bytes
+                };
 
                 let decompressed_bytes = GzipDecoder::new(BufReader::new(tar_gz_bytes.as_slice()));
                 let archive = Archive::new(decompressed_bytes);
@@ -972,6 +982,20 @@ impl ExtensionStore {
     }
 
     pub fn install_latest_extension(&mut self, extension_id: Arc<str>, cx: &mut Context<Self>) {
+        if matches!(extension_id.as_ref(), "kotlin" | "java")
+            && let Some(bundle) = paths::bundled_android_languages_dir()
+            && let Ok(url) = Url::from_file_path(bundle.join(format!("{extension_id}.tar.gz")))
+        {
+            self.install_or_upgrade_extension_at_endpoint(
+                extension_id,
+                url,
+                ExtensionOperation::Install,
+                cx,
+            )
+            .detach_and_log_err(cx);
+            return;
+        }
+
         log::info!("installing extension {extension_id} latest version");
 
         let schema_versions = schema_version_range();

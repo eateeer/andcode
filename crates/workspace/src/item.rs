@@ -34,6 +34,37 @@ use std::{
 use ui::{Color, Icon, IntoElement, Label, LabelCommon};
 use util::ResultExt;
 
+/// Resolve the search result's origin from the worktree index without opening Gradle files.
+pub fn project_search_icon(
+    project: &Project,
+    path: Option<&ProjectPath>,
+    cx: &App,
+) -> SharedString {
+    let asset = match path {
+        None => "platform/ide/externalLink",
+        Some(path) => {
+            let is_module = project
+                .worktree_for_id(path.worktree_id, cx)
+                .is_some_and(|tree| {
+                    let tree = tree.read(cx);
+                    path.path.ancestors().skip(1).any(|dir| {
+                        ["build.gradle", "build.gradle.kts"].iter().any(|name| {
+                            util::rel_path::RelPath::from_unix_str(name).is_ok_and(|script| {
+                                tree.entry_for_path(&dir.join(script)).is_some()
+                            })
+                        })
+                    })
+                });
+            if is_module {
+                "platform/nodes/module"
+            } else {
+                "platform/nodes/ideaProject"
+            }
+        }
+    };
+    theme::studio_icon_path(asset, theme::GlobalTheme::theme(cx).appearance())
+}
+
 pub const LEADER_UPDATE_THROTTLE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy, Debug)]

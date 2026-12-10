@@ -7,14 +7,14 @@ use settings::{RegisterSetting, Settings};
 
 /// Base key bindings scheme. Base keymaps can be overridden with user keymaps.
 ///
-/// Default: Zed
+/// Default: JetBrains
 #[derive(
     Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default, RegisterSetting,
 )]
 pub enum BaseKeymap {
-    #[default]
     Zed,
     VSCode,
+    #[default]
     JetBrains,
     SublimeText,
     Atom,

@@ -1,8 +1,8 @@
 use editor::{Bias, Editor, SelectionEffects, scroll::Autoscroll, styled_runs_for_code_label};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
-    App, Context, DismissEvent, Entity, HighlightStyle, ParentElement, StyledText, Task, TaskExt,
-    TextStyle, WeakEntity, Window, relative,
+    App, Context, DismissEvent, Entity, HighlightStyle, ParentElement, StyledText, Task, TextStyle,
+    WeakEntity, Window, relative,
 };
 use ordered_float::OrderedFloat;
 use picker::{Picker, PickerDelegate, PreviewUpdate};
@@ -14,6 +14,7 @@ use theme_settings::ThemeSettings;
 use util::ResultExt;
 use workspace::{
     Workspace,
+    notifications::NotifyTaskExt,
     ui::{LabelLike, ListItem, ListItemSpacing, prelude::*},
 };
 
@@ -34,6 +35,61 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+pub fn open_symbol(
+    workspace: WeakEntity<Workspace>,
+    project: &Entity<Project>,
+    symbol: Symbol,
+    secondary: bool,
+    window: &Window,
+    cx: &mut App,
+) -> Task<anyhow::Result<()>> {
+    let buffer = project.update(cx, |project, cx| {
+        project.open_buffer_for_symbol(&symbol, cx)
+    });
+    window.spawn(cx, async move |cx| {
+        let buffer = buffer.await?;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let position = buffer
+                .read(cx)
+                .clip_point_utf16(symbol.range.start, Bias::Left);
+            let pane = if secondary {
+                workspace.adjacent_pane(window, cx)
+            } else {
+                workspace.active_pane().clone()
+            };
+
+            let editor = workspace.open_project_item::<Editor>(
+                secondary.then_some(pane),
+                buffer,
+                true,
+                true,
+                true,
+                true,
+                window,
+                cx,
+            );
+
+            editor.update(cx, |editor, cx| {
+                let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
+                let Some(buffer_snapshot) = multibuffer_snapshot.as_singleton() else {
+                    return;
+                };
+                let text_anchor = buffer_snapshot.anchor_before(position);
+                let Some(anchor) = multibuffer_snapshot.anchor_in_buffer(text_anchor) else {
+                    return;
+                };
+                editor.change_selections(
+                    SelectionEffects::scroll(Autoscroll::center()).unfold(),
+                    window,
+                    cx,
+                    |s| s.select_ranges([anchor..anchor]),
+                );
+            });
+        })?;
+        anyhow::Ok(())
+    })
 }
 
 pub struct ProjectSymbolsDelegate {
@@ -121,55 +177,15 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             .get(self.selected_match_index)
             .map(|mat| self.symbols[mat.candidate_id].clone())
         {
-            let buffer = self.project.update(cx, |project, cx| {
-                project.open_buffer_for_symbol(&symbol, cx)
-            });
-            let symbol = symbol.clone();
-            let workspace = self.workspace.clone();
-            cx.spawn_in(window, async move |_, cx| {
-                let buffer = buffer.await?;
-                workspace.update_in(cx, |workspace, window, cx| {
-                    let position = buffer
-                        .read(cx)
-                        .clip_point_utf16(symbol.range.start, Bias::Left);
-                    let pane = if secondary {
-                        workspace.adjacent_pane(window, cx)
-                    } else {
-                        workspace.active_pane().clone()
-                    };
-
-                    let editor = workspace.open_project_item::<Editor>(
-                        secondary.then_some(pane),
-                        buffer,
-                        true,
-                        true,
-                        true,
-                        true,
-                        window,
-                        cx,
-                    );
-
-                    editor.update(cx, |editor, cx| {
-                        let multibuffer_snapshot = editor.buffer().read(cx).snapshot(cx);
-                        let Some(buffer_snapshot) = multibuffer_snapshot.as_singleton() else {
-                            return;
-                        };
-                        let text_anchor = buffer_snapshot.anchor_before(position);
-                        let Some(anchor) = multibuffer_snapshot.anchor_in_buffer(text_anchor)
-                        else {
-                            return;
-                        };
-                        editor.change_selections(
-                            SelectionEffects::scroll(Autoscroll::center()).unfold(),
-                            window,
-                            cx,
-                            |s| s.select_ranges([anchor..anchor]),
-                        );
-                    });
-                })?;
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
+            open_symbol(
+                self.workspace.clone(),
+                &self.project,
+                symbol,
+                secondary,
+                window,
+                cx,
+            )
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
             cx.emit(DismissEvent);
         }
     }
@@ -280,6 +296,20 @@ impl PickerDelegate for ProjectSymbolsDelegate {
                 signature: _,
             } => abs_path.to_string_lossy(),
         };
+        let icons = file_icons::studio::active(cx).then(|| {
+            let (file, location) = match &symbol.path {
+                SymbolLocation::InProject(path) => (path.path.as_std_path(), Some(path)),
+                SymbolLocation::OutsideProject { abs_path, .. } => (abs_path.as_ref(), None),
+            };
+            (
+                Icon::from_path(file_icons::studio::symbol_icon(symbol.kind, file, cx)),
+                Icon::from_path(workspace::item::project_search_icon(
+                    self.project.read(cx),
+                    location,
+                    cx,
+                )),
+            )
+        });
         let label = symbol.label.text.clone();
         let line_number = symbol.range.start.0.row + 1;
         let path = path.into_owned();
@@ -312,6 +342,9 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             ListItem::new(ix)
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
+                .when_some(icons, |row, (symbol, origin)| {
+                    row.start_slot(symbol).end_slot(origin)
+                })
                 .toggle_state(selected)
                 .child(
                     v_flex()

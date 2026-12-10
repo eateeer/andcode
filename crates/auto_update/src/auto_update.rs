@@ -313,7 +313,7 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
     {
         drop(window.prompt(
             gpui::PromptLevel::Info,
-            "Zed was installed via a package manager.",
+            "Automatic updates are unavailable for this installation.",
             Some(&message),
             &["OK"],
             cx,

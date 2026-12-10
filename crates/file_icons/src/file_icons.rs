@@ -1,3 +1,5 @@
+pub mod studio;
+
 use std::sync::Arc;
 use std::{path::Path, str};
 
@@ -91,6 +93,13 @@ impl FileIcons {
                 return maybe_path;
             }
         }
+        if studio::active(cx)
+            && let Some(extension) = extension
+            && extension.bytes().any(|byte| byte.is_ascii_uppercase())
+            && let Some(icon) = get_icon_from_suffix(&extension.to_ascii_lowercase())
+        {
+            return Some(icon);
+        }
         this.get_icon_for_type("default", cx)
     }
 
@@ -132,6 +141,11 @@ impl FileIcons {
             }
         }
 
+        if studio::active(cx)
+            && let Some(asset) = studio::source_directory(path)
+        {
+            return Some(studio::asset_path(asset, cx));
+        }
         get_folder_icon(GlobalTheme::icon_theme(cx), path, expanded)
             .or_else(|| {
                 Self::default_icon_theme(cx)
@@ -202,6 +216,73 @@ impl FileIcons {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// Check both palettes and exact names through the same lookup used by panels and pickers.
+    #[gpui::test]
+    fn studio_project_and_search_icons(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            theme::init(theme::LoadThemes::JustBase, cx);
+            let registry = ThemeRegistry::global(cx);
+            GlobalTheme::update_icon_theme(
+                cx,
+                registry
+                    .get_icon_theme(theme::STUDIO_ICON_THEME_NAME)
+                    .unwrap(),
+            );
+            for appearance in [theme::Appearance::Light, theme::Appearance::Dark] {
+                let mut palette = GlobalTheme::theme(cx).clone();
+                Arc::make_mut(&mut palette).appearance = appearance;
+                GlobalTheme::update_theme(cx, palette);
+                for (file, expected) in [
+                    ("Player.kt", "kotlin/kotlin"),
+                    ("Player.java", "platform/fileTypes/java"),
+                    ("build.gradle.kts", "kotlin/kotlinGradleScript"),
+                    ("init.kts", "kotlin/kotlinScript"),
+                    (
+                        "AndroidManifest.xml",
+                        "android/shell/filetree/manifest-file",
+                    ),
+                    ("layout/main.xml", "platform/fileTypes/xml"),
+                    ("logo.PNG", "platform/fileTypes/image"),
+                    ("unknown", "platform/fileTypes/unknown"),
+                ] {
+                    assert_eq!(
+                        FileIcons::get_icon(Path::new(file), cx),
+                        Some(theme::studio_icon_path(expected, appearance)),
+                        "{file}"
+                    );
+                }
+                for (kind, expected) in [
+                    (language_core::SymbolKind::Class, "kotlin/classKotlin"),
+                    (
+                        language_core::SymbolKind::Interface,
+                        "kotlin/interfaceKotlin",
+                    ),
+                    (language_core::SymbolKind::Enum, "kotlin/enumKotlin"),
+                ] {
+                    assert_eq!(
+                        studio::symbol_icon(kind, Path::new("Player.kt"), cx),
+                        theme::studio_icon_path(expected, appearance)
+                    );
+                }
+                for (dir, expected) in [
+                    ("app/src/main/java", "sourceRoot"),
+                    ("app/src/androidTest/kotlin", "testRoot"),
+                    ("app/src/main/kotlin/com/example", "package"),
+                    ("app/src/main/res", "resourcesRoot"),
+                    ("other/java", "folder"),
+                ] {
+                    assert_eq!(
+                        FileIcons::get_folder_icon(false, Path::new(dir), cx),
+                        Some(theme::studio_icon_path(
+                            &format!("platform/nodes/{expected}"),
+                            appearance
+                        ))
+                    );
+                }
+            }
+        });
+    }
 
     #[gpui::test]
     fn test_folder_indicators_per_setting(cx: &mut gpui::TestAppContext) {

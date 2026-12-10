@@ -38,6 +38,52 @@ use std::{
     time::Duration,
 };
 
+/// A watched directory is already populated, but an ignored child still needs its first scan.
+#[gpui::test]
+async fn test_expand_reuses_watched_directory(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({".gitignore": "src/generated/\n", "src": {"generated": {"value.kt": ""}}}),
+    )
+    .await;
+    let tree = Worktree::local(
+        Path::new("/root"),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+        .await;
+    let count = fs.metadata_call_count();
+    tree.update(cx, |tree, cx| {
+        tree.expand_entry(tree.entry_for_path(rel_path("src")).unwrap().id, cx)
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs.metadata_call_count(), count);
+    tree.update(cx, |tree, cx| {
+        tree.expand_entry(
+            tree.entry_for_path(rel_path("src/generated")).unwrap().id,
+            cx,
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(tree.read_with(cx, |tree, _| {
+        tree.entry_for_path(rel_path("src/generated/value.kt"))
+            .is_some()
+    }));
+}
+
 #[gpui::test]
 async fn test_traversal(cx: &mut TestAppContext) {
     init_test(cx);
@@ -7745,6 +7791,47 @@ async fn test_file_scan_depth_outside_repo(cx: &mut TestAppContext) {
         );
         assert!(!tree.entry_for_path(rel_path("junk/a")).unwrap().is_ignored);
         assert_eq!(tree.deferred_scan_dir_count(), 1);
+    });
+}
+
+#[gpui::test]
+async fn test_file_scan_depth_in_gradle_sources(cx: &mut TestAppContext) {
+    init_test(cx);
+    set_file_scan_depth(cx, Some(5));
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({"app": {
+            "build.gradle.kts": "",
+            "src": {"main": {"java": {"com": {"example": {"Player.kt": ""}}}}},
+            "build": {"tmp": {"a": {"b": {"c": {"output.txt": ""}}}}}
+        }}),
+    )
+    .await;
+    let tree = build_worktree(fs.clone(), path!("/root"), cx).await;
+    tree.read_with(cx, |tree, _| {
+        assert!(
+            tree.entry_for_path(rel_path("app/src/main/java/com/example/Player.kt"))
+                .is_some()
+        );
+        assert!(
+            tree.entry_for_path(rel_path("app/build/tmp/a/b/c/output.txt"))
+                .is_none()
+        );
+    });
+    fs.insert_tree(
+        path!("/root/app/src/main/java/com/example/feature"),
+        json!({"Viewer.java": ""}),
+    )
+    .await;
+    tree.flush_fs_events(cx).await;
+    tree.read_with(cx, |tree, _| {
+        assert!(
+            tree.entry_for_path(rel_path(
+                "app/src/main/java/com/example/feature/Viewer.java"
+            ))
+            .is_some()
+        );
     });
 }
 

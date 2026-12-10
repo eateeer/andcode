@@ -278,6 +278,8 @@ pub struct LargestWorktreeDiagnostics {
 }
 
 pub struct WorktreeStore {
+    /// Owned by the visible worktree so removing it also cancels pending index work.
+    pub(crate) text_indexes: HashMap<WorktreeId, crate::project_search::TextIndex>,
     next_entry_id: Arc<AtomicUsize>,
     next_worktree_id: WorktreeIdCounter,
     downstream_client: Option<(AnyProtoClient, u64)>,
@@ -326,6 +328,7 @@ impl WorktreeStore {
         next_worktree_id: WorktreeIdCounter,
     ) -> Self {
         Self {
+            text_indexes: Default::default(),
             next_entry_id: Default::default(),
             next_worktree_id,
             loading_worktrees: Default::default(),
@@ -346,6 +349,7 @@ impl WorktreeStore {
         next_worktree_id: WorktreeIdCounter,
     ) -> Self {
         Self {
+            text_indexes: Default::default(),
             next_entry_id: Default::default(),
             next_worktree_id,
             loading_worktrees: Default::default(),
@@ -1066,12 +1070,20 @@ impl WorktreeStore {
             WorktreeHandle::Weak(worktree.downgrade())
         };
         self.worktrees.push(handle);
+        if self.scanning_enabled
+            && worktree.read(cx).is_visible()
+            && !worktree.read(cx).is_single_file()
+            && self.fs().is_some_and(|fs| !fs.is_fake())
+        {
+            let index = crate::project_search::TextIndex::new(worktree, cx);
+            self.text_indexes.insert(worktree_id, index);
+        }
 
         cx.emit(WorktreeStoreEvent::WorktreeAdded(worktree.clone()));
         self.send_project_updates(cx);
 
         let handle_id = worktree.entity_id();
-        cx.subscribe(worktree, |_, worktree, event, cx| {
+        cx.subscribe(worktree, |this, worktree, event, cx| {
             let worktree_id = worktree.read(cx).id();
             match event {
                 worktree::Event::UpdatedEntries(changes) => {
@@ -1098,11 +1110,16 @@ impl WorktreeStore {
                         worktree_id,
                     ));
                 }
-                worktree::Event::UpdatedRootAbsPath { .. } => {}
+                worktree::Event::UpdatedRootAbsPath { .. } => {
+                    if let Some(index) = this.text_indexes.get_mut(&worktree_id) {
+                        *index = crate::project_search::TextIndex::new(&worktree, cx);
+                    }
+                }
             }
         })
         .detach();
         cx.observe_release(worktree, move |this, worktree, cx| {
+            this.text_indexes.remove(&worktree.id());
             cx.emit(WorktreeStoreEvent::WorktreeReleased(
                 handle_id,
                 worktree.id(),
@@ -1117,6 +1134,7 @@ impl WorktreeStore {
     }
 
     pub fn remove_worktree(&mut self, id_to_remove: WorktreeId, cx: &mut Context<Self>) {
+        self.text_indexes.remove(&id_to_remove);
         let mut removed = false;
         self.worktrees.retain(|worktree| {
             if let Some(worktree) = worktree.upgrade() {

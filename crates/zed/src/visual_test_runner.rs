@@ -35,6 +35,10 @@
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
 
+#[cfg(target_os = "macos")]
+#[path = "zed/android_workspace.rs"]
+mod android_workspace;
+
 // Stub main for non-macOS platforms
 #[cfg(not(target_os = "macos"))]
 fn main() {
@@ -69,9 +73,6 @@ fn main() {
         .expect("Failed to canonicalize temp directory");
     let project_path = canonical_temp.join("project");
     std::fs::create_dir_all(&project_path).expect("Failed to create project directory");
-
-    // Create test files in the real filesystem
-    create_test_files(&project_path);
 
     let test_result = std::panic::catch_unwind(|| run_visual_tests(project_path, update_baseline));
 
@@ -186,15 +187,23 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         AppState::set_global(app_state.clone(), cx);
     });
 
+    let android_preview = std::env::args().any(|arg| arg == "--android-layout");
+
     // Initialize all Zed subsystems
     cx.update(|cx| {
         gpui_tokio::init(cx);
-        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        let themes = if android_preview {
+            theme::LoadThemes::All(Box::new(Assets))
+        } else {
+            theme::LoadThemes::JustBase
+        };
+        theme_settings::init(themes, cx);
         client::init(&app_state.client, cx);
         audio::init(cx);
         workspace::init(app_state.clone(), cx);
         release_channel::init(semver::Version::new(0, 0, 0), cx);
         command_palette::init(cx);
+        file_finder::init(cx);
         editor::init(cx);
         call::init(app_state.client.clone(), app_state.user_store.clone(), cx);
         title_bar::init(cx);
@@ -265,6 +274,49 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         origin: point(px(0.0), px(0.0)),
         size: window_size,
     };
+
+    if android_preview {
+        cx.update(|cx| {
+            // Exercise the ordinary macOS profile and defaults instead of forcing the preview theme.
+            anyhow::ensure!(paths::config_dir() == &paths::home_dir().join(".config/zedroid"));
+            let settings = theme_settings::ThemeSettings::get_global(cx);
+            anyhow::ensure!(theme::GlobalTheme::theme(cx).name.as_ref() == "Studio Light");
+            anyhow::ensure!(settings.ui_font.family.as_ref() == "Inter");
+            let base = settings.ui_font_size(cx);
+            anyhow::ensure!(base == px(14.0));
+            anyhow::ensure!(ui::TextSize::Default.rems(cx).to_pixels(base) == px(14.0));
+            anyhow::ensure!(ui::TextSize::Small.rems(cx).to_pixels(base) == px(12.0));
+            anyhow::ensure!(settings.buffer_font.family.as_ref() == "JetBrains Mono");
+            anyhow::Ok(())
+        })?;
+        std::fs::write(
+            project_path.join("settings.gradle.kts"),
+            "rootProject.name = \"Preview\"",
+        )?;
+        std::fs::write(
+            project_path.join("build.gradle.kts"),
+            "plugins {\n    id(\"com.android.application\")\n}\n\nandroid {\n    namespace = \"com.example.preview\"\n    compileSdk = 35\n}\n",
+        )?;
+        if std::env::args().any(|arg| arg == "--search-icons") {
+            let source = project_path.join("player/src/main/java/com/example/player/ui/detail");
+            std::fs::create_dir_all(&source)?;
+            std::fs::write(project_path.join("player/build.gradle.kts"), "")?;
+            std::fs::write(project_path.join("player/src/main/AndroidManifest.xml"), "<manifest/>")?;
+            for file in ["PlayerController.kt", "PlayerAdapter.java", "player_detail.xml"] {
+                std::fs::write(source.join(file), "")?;
+            }
+        }
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&project_path)
+            .status()?;
+        anyhow::ensure!(
+            status.success(),
+            "Could not create the preview Git repository"
+        );
+    } else {
+        create_test_files(&project_path);
+    }
 
     // Create a project for the workspace
     let project = cx.update(|cx| {
@@ -353,14 +405,20 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 
     cx.run_until_parked();
 
-    // Open main.rs in the editor
+    let editor_path = if std::env::args().any(|arg| arg == "--search-icons") {
+        "player/src/main/java/com/example/player/ui/detail/PlayerController.kt"
+    } else if android_preview {
+        "build.gradle.kts"
+    } else {
+        "src/main.rs"
+    };
     let open_file_task = workspace_window
         .update(&mut cx, |workspace, window, cx| {
             let worktree = workspace.project().read(cx).worktrees(cx).next();
             if let Some(worktree) = worktree {
                 let worktree_id = worktree.read(cx).id();
                 let rel_path: std::sync::Arc<util::rel_path::RelPath> =
-                    util::rel_path::rel_path("src/main.rs").into();
+                    util::rel_path::rel_path(editor_path).into();
                 let project_path: project::ProjectPath = (worktree_id, rel_path).into();
                 Some(workspace.open_path(project_path, None, true, window, cx))
             } else {
@@ -397,6 +455,10 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     .log_err();
 
     cx.run_until_parked();
+
+    if android_preview {
+        return android_layout_preview(workspace_window, &mut cx);
+    }
 
     // Track test results
     let mut passed = 0;
@@ -688,6 +750,169 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 enum TestResult {
     Passed,
     BaselineUpdated(PathBuf),
+}
+
+#[cfg(target_os = "macos")]
+fn android_layout_preview(
+    handle: WindowHandle<Workspace>,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    use android_workspace::{ToggleDeviceExplorer, ToggleLogcat};
+    use git_ui::git_panel::GitPanel;
+    use terminal_view::terminal_panel::TerminalPanel;
+    use workspace::Panel;
+
+    let (ready, workspace, window_cx) = handle.update(cx, |workspace, window, cx| {
+        (
+            android_workspace::init(workspace, window, cx),
+            workspace.weak_handle(),
+            window.to_async(cx),
+        )
+    })?;
+    cx.background_executor.allow_parking();
+    cx.foreground_executor.block_test(ready);
+    let (git_panel, terminal) = cx.foreground_executor.block_test(async {
+        futures::try_join!(
+            GitPanel::load(workspace.clone(), window_cx.clone()),
+            TerminalPanel::load(workspace, window_cx)
+        )
+    })?;
+    cx.background_executor.forbid_parking();
+    handle.update(cx, |workspace, window, cx| {
+        anyhow::ensure!(
+            workspace.tool_rail_layout.read(cx).is_some(),
+            "Gradle fixture was not recognized"
+        );
+        workspace.add_panel(git_panel, window, cx);
+        workspace.add_panel(terminal, window, cx);
+        workspace.focus_panel::<GitPanel>(window, cx);
+        anyhow::Ok(())
+    })??;
+    // MultiWorkspace installs the workspace action handlers on the window root.
+    let window_handle = handle.into();
+    let workspace = handle.entity(cx)?;
+    cx.update_window(window_handle, |_, window, cx| {
+        window.replace_root(cx, |window, cx| {
+            MultiWorkspace::new(workspace.clone(), window, cx)
+        });
+    })?;
+    let draw_workspace = |cx: &mut VisualTestAppContext| -> Result<()> {
+        cx.run_until_parked();
+        cx.update_window(window_handle, |_, window, cx| window.draw(cx).clear(cx))?;
+        Ok(())
+    };
+    draw_workspace(cx)?;
+    cx.dispatch_action(window_handle, ToggleDeviceExplorer);
+    draw_workspace(cx)?;
+    cx.dispatch_action(window_handle, ToggleLogcat);
+    cx.run_until_parked();
+    let height = px(294.);
+    cx.update_window(window_handle, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.bottom_dock().update(cx, |dock, cx| {
+                dock.resize_panel_sizes(Some(height), None, window, cx)
+            });
+            workspace.focus_center_pane(window, cx);
+        })
+    })?;
+    let output = PathBuf::from(
+        std::env::var_os("VISUAL_TEST_OUTPUT_DIR").unwrap_or_else(|| "target/visual_tests".into()),
+    );
+    std::fs::create_dir_all(&output)?;
+    for (name, is_open) in [("expanded", true), ("collapsed", false), ("restored", true)] {
+        if name != "expanded" {
+            cx.dispatch_action(window_handle, ToggleLogcat);
+        }
+        cx.run_until_parked();
+        cx.update_window(window_handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                for (dock, expected) in [
+                    (workspace.left_dock(), Some(GitPanel::persistent_name())),
+                    (workspace.right_dock(), Some("Device Explorer")),
+                    (workspace.bottom_dock(), is_open.then_some("Logcat")),
+                ] {
+                    anyhow::ensure!(
+                        dock.read(cx)
+                            .visible_panel()
+                            .map(|panel| panel.persistent_name())
+                            == expected,
+                        "Unexpected {:?} panel in {name}: expected {expected:?}, found {:?}",
+                        dock.read(cx).position(),
+                        dock.read(cx)
+                            .visible_panel()
+                            .map(|panel| panel.persistent_name())
+                    );
+                }
+                anyhow::ensure!(
+                    workspace
+                        .bottom_dock()
+                        .read(cx)
+                        .stored_active_panel_size(window, cx)
+                        == is_open.then_some(height),
+                    "Logcat height changed in {name}"
+                );
+                window.refresh();
+                anyhow::Ok(())
+            })
+        })??;
+        draw_workspace(cx)?;
+        cx.capture_screenshot(window_handle)?
+            .save(output.join(format!("android-layout-{name}.png")))?;
+    }
+    if let Some(query) = std::env::args().find_map(|arg| arg.strip_prefix("--logcat-filter=").map(str::to_owned)) {
+        cx.simulate_input(window_handle, &query);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(50));
+            draw_workspace(cx)?;
+        }
+        cx.capture_screenshot(window_handle)?.save(output.join("android-logcat-filtered.png"))?;
+    }
+    if std::env::args().any(|arg| arg == "--search-icons") {
+        cx.update_window(window_handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_panel::<ProjectPanel>(window, cx);
+                workspace.focus_center_pane(window, cx);
+            });
+        })?;
+        draw_workspace(cx)?;
+        cx.capture_screenshot(window_handle)?.save(output.join("android-project-icons.png"))?;
+        cx.dispatch_action(window_handle, workspace::ToggleFileFinder::default());
+        draw_workspace(cx)?;
+        cx.simulate_input(window_handle, "player");
+        cx.advance_clock(Duration::from_millis(300));
+        draw_workspace(cx)?;
+        cx.capture_screenshot(window_handle)?.save(output.join("android-file-finder-icons.png"))?;
+        let previous_theme = cx.update(|cx| {
+            let previous = theme::GlobalTheme::theme(cx).clone();
+            let dark = theme::ThemeRegistry::global(cx).get("Studio Dark")?;
+            theme::GlobalTheme::update_theme(cx, dark);
+            cx.refresh_windows();
+            anyhow::Ok(previous)
+        })?;
+        draw_workspace(cx)?;
+        cx.capture_screenshot(window_handle)?.save(output.join("android-file-finder-icons-dark.png"))?;
+        cx.update(|cx| {
+            theme::GlobalTheme::update_theme(cx, previous_theme);
+            cx.refresh_windows();
+        });
+        cx.update_window(window_handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx));
+        })?;
+        draw_workspace(cx)?;
+        cx.dispatch_action(window_handle, android_workspace::SearchEverywhere);
+        draw_workspace(cx)?;
+        cx.simulate_input(window_handle, "player");
+        draw_workspace(cx)?;
+        cx.advance_clock(Duration::from_millis(300));
+        draw_workspace(cx)?;
+        cx.capture_screenshot(window_handle)?
+            .save(output.join("android-search-icons.png"))?;
+    }
+    println!(
+        "Android layout preview passed. Screenshots saved in {}",
+        output.display()
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

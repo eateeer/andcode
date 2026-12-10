@@ -11,9 +11,97 @@ on:
 permissions:
   contents: read
 jobs:
+  andcode_macos_aarch64:
+    needs:
+    - check_nightly_tag
+    if: github.repository == 'eateeer/andcode' && needs.check_nightly_tag.outputs.skip != 'true'
+    runs-on: macos-26
+    steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+    - name: release::andcode_macos
+      run: xcodebuild -downloadComponent MetalToolchain
+    - name: release::andcode_macos
+      run: |-
+        echo "$CHANNEL" > crates/zed/RELEASE_CHANNEL
+        ./script/bundle-mac aarch64-apple-darwin
+      env:
+        CHANNEL: nightly
+    - name: run_bundling::upload_artifact
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: Andcode-aarch64.dmg
+        path: target/aarch64-apple-darwin/release/Andcode-aarch64.dmg
+        if-no-files-found: error
+  andcode_macos_x86_64:
+    needs:
+    - check_nightly_tag
+    if: github.repository == 'eateeer/andcode' && needs.check_nightly_tag.outputs.skip != 'true'
+    runs-on: macos-26
+    steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+    - name: release::andcode_macos
+      run: xcodebuild -downloadComponent MetalToolchain
+    - name: release::andcode_macos
+      run: |-
+        echo "$CHANNEL" > crates/zed/RELEASE_CHANNEL
+        ./script/bundle-mac x86_64-apple-darwin
+      env:
+        CHANNEL: nightly
+    - name: run_bundling::upload_artifact
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: Andcode-x86_64.dmg
+        path: target/x86_64-apple-darwin/release/Andcode-x86_64.dmg
+        if-no-files-found: error
+  andcode_release:
+    needs:
+    - andcode_macos_aarch64
+    - andcode_macos_x86_64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: release::download_workflow_artifacts
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        path: ./artifacts/
+    - name: release::andcode_macos
+      run: |
+        tag="$GITHUB_REF_NAME"
+        flags=(--verify-tag)
+        if [[ "$CHANNEL" == nightly ]]; then
+            tag="nightly-$GITHUB_SHA"
+            flags=(--target "$GITHUB_SHA" --prerelease)
+        elif [[ "$CHANNEL" == preview ]]; then
+            flags+=(--prerelease)
+        fi
+        assets=("artifacts/$ARM_DMG/$ARM_DMG" "artifacts/$INTEL_DMG/$INTEL_DMG")
+        for asset in "${assets[@]}"; do test -s "$asset"; done
+        if ! draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            gh release create "$tag" --draft --title "Andcode $tag" --generate-notes "${flags[@]}"
+        elif [[ "$draft" == false ]]; then
+            echo "Release $tag is already published."
+            exit 0
+        fi
+        gh release upload "$tag" "${assets[@]}" --clobber
+        if [[ "$CHANNEL" == nightly ]]; then
+            gh release edit "$tag" --draft=false
+        fi
+      env:
+        CHANNEL: nightly
+        ARM_DMG: Andcode-aarch64.dmg
+        INTEL_DMG: Andcode-x86_64.dmg
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   check_nightly_tag:
-    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions') || github.repository == 'eateeer/andcode'
+    runs-on: ubuntu-latest
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -23,7 +111,11 @@ jobs:
     - id: check
       name: release_nightly::check_nightly_tag
       run: |
-        NIGHTLY_SHA=$(git rev-parse "nightly" 2>/dev/null || echo "")
+        if [[ "$GITHUB_REPOSITORY" == eateeer/andcode ]]; then
+            NIGHTLY_SHA=$(git ls-remote --refs origin "refs/tags/nightly-$GITHUB_SHA" | cut -f1)
+        else
+            NIGHTLY_SHA=$(git rev-parse "nightly" 2>/dev/null || echo "")
+        fi
         if [ "$NIGHTLY_SHA" = "$GITHUB_SHA" ]; then
             echo "Nightly tag already points to current commit. Skipping."
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -318,8 +410,8 @@ jobs:
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
-        name: Zed-aarch64.dmg
-        path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+        name: Andcode-aarch64.dmg
+        path: target/aarch64-apple-darwin/release/Andcode-aarch64.dmg
         if-no-files-found: error
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -385,8 +477,8 @@ jobs:
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
-        name: Zed-x86_64.dmg
-        path: target/x86_64-apple-darwin/release/Zed-x86_64.dmg
+        name: Andcode-x86_64.dmg
+        path: target/x86_64-apple-darwin/release/Andcode-x86_64.dmg
         if-no-files-found: error
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -621,8 +713,8 @@ jobs:
       run: |-
         mkdir -p release-artifacts/
 
-        mv ./artifacts/Zed-aarch64.dmg/Zed-aarch64.dmg release-artifacts/Zed-aarch64.dmg
-        mv ./artifacts/Zed-x86_64.dmg/Zed-x86_64.dmg release-artifacts/Zed-x86_64.dmg
+        mv ./artifacts/Andcode-aarch64.dmg/Andcode-aarch64.dmg release-artifacts/Andcode-aarch64.dmg
+        mv ./artifacts/Andcode-x86_64.dmg/Andcode-x86_64.dmg release-artifacts/Andcode-x86_64.dmg
         mv ./artifacts/zed-linux-aarch64.tar.gz/zed-linux-aarch64.tar.gz release-artifacts/zed-linux-aarch64.tar.gz
         mv ./artifacts/zed-linux-x86_64.tar.gz/zed-linux-x86_64.tar.gz release-artifacts/zed-linux-x86_64.tar.gz
         mv ./artifacts/bwrap-linux-aarch64.gz/bwrap-linux-aarch64.gz release-artifacts/bwrap-linux-aarch64.gz
@@ -733,7 +825,7 @@ jobs:
     - bundle_windows_x86_64
     - publish_snap_x86_64
     - publish_snap_aarch64
-    if: failure()
+    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions') && failure()
     runs-on: namespace-profile-2x4-ubuntu-2404
     steps:
     - name: release::send_slack_message

@@ -2520,6 +2520,29 @@ impl FileFinderDelegate {
                     .size(IconSize::Small)
                     .into_any_element(),
             ),
+            Match::Search(found) if settings.file_icons && file_icons::studio::active(cx) => {
+                let path = project_path_for_search_match(&self.project, &found.0, cx);
+                Some(
+                    Icon::from_path(workspace::item::project_search_icon(
+                        self.project.read(cx),
+                        Some(&path),
+                        cx,
+                    ))
+                    .into_any_element(),
+                )
+            }
+            Match::Absolute(absolute) if settings.file_icons && file_icons::studio::active(cx) => {
+                let project = self.project.read(cx);
+                let path = project.project_path_for_absolute_path(absolute, cx);
+                Some(
+                    Icon::from_path(workspace::item::project_search_icon(
+                        project,
+                        path.as_ref(),
+                        cx,
+                    ))
+                    .into_any_element(),
+                )
+            }
             Match::Search(_) | Match::Absolute(_) | Match::Channel { .. } => Some(
                 div()
                     .flex_none()
@@ -2532,6 +2555,15 @@ impl FileFinderDelegate {
         Some(
             ListItem::new(ix)
                 .spacing(ListItemSpacing::Sparse)
+                .when(
+                    self.workspace.upgrade().is_some_and(|workspace| {
+                        workspace.read(cx).tool_rail_layout.read(cx).is_some()
+                    }),
+                    |row| {
+                        row.spacing(ListItemSpacing::Dense)
+                            .height(gpui::rems(22.0 / 14.0))
+                    },
+                )
                 .inset(true)
                 .toggle_state(selected)
                 .start_slot::<AnyElement>(start_slot)

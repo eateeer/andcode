@@ -33,6 +33,7 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
+    inset: bool,
     position: TabPosition,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
@@ -48,12 +49,18 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
+            inset: false,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
             start_slot: None,
             end_slot: None,
             children: SmallVec::new(),
         }
+    }
+
+    pub fn inset(mut self, inset: bool) -> Self {
+        self.inset = inset;
+        self
     }
 
     pub fn position(mut self, position: TabPosition) -> Self {
@@ -145,7 +152,7 @@ impl RenderOnce for Tab {
             .h(Tab::container_height(cx))
             .bg(tab_bg)
             .border_color(cx.theme().colors().border)
-            .map(|this| match self.position {
+            .when(!self.inset, |this| match self.position {
                 TabPosition::First => {
                     if self.selected {
                         this.pl_px().border_r_1().pb_px()
@@ -164,12 +171,26 @@ impl RenderOnce for Tab {
                 TabPosition::Middle(Ordering::Less) => this.border_l_1().pr_px().border_b_1(),
                 TabPosition::Middle(Ordering::Greater) => this.border_r_1().pl_px().border_b_1(),
             })
+            .when(self.inset, |tab| {
+                tab.bg(cx.theme().colors().tab_bar_background)
+                    .flex()
+                    .items_center()
+                    .px(px(2.))
+            })
             .cursor_pointer()
             .child(
                 h_flex()
                     .group("")
                     .relative()
                     .h(Tab::content_height(cx))
+                    .when(self.inset, |tab| {
+                        tab.h(Tab::content_height(cx) - px(6.))
+                            .rounded_sm()
+                            .bg(tab_bg)
+                            .when(self.selected, |tab| {
+                                tab.border_1().border_color(cx.theme().colors().border)
+                            })
+                    })
                     .px(DynamicSpacing::Base04.px(cx))
                     .gap(DynamicSpacing::Base04.rems(cx))
                     .text_color(text_color)

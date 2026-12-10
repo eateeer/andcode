@@ -7,7 +7,7 @@ check_remaining_installations() {
     platform="$(uname -s)"
     if [ "$platform" = "Darwin" ]; then
         # Check for any Zed variants in /Applications
-        remaining=$(ls -d /Applications/Zed*.app 2>/dev/null | wc -l)
+        remaining=$(ls -d /Applications/Andcode*.app 2>/dev/null | wc -l)
         [ "$remaining" -eq 0 ]
     else
         # Check for any Zed variants in ~/.local
@@ -17,11 +17,11 @@ check_remaining_installations() {
 }
 
 prompt_remove_preferences() {
-    printf "Do you want to keep your Zed preferences? [Y/n] "
+    printf "Do you want to keep your $1 preferences? [Y/n] "
     read -r response
     case "$response" in
         [nN]|[nN][oO])
-            rm -rf "$HOME/.config/zed"
+            rm -rf "$2"
             echo "Preferences removed."
             ;;
         *)
@@ -45,7 +45,7 @@ main() {
 
     "$platform"
 
-    echo "Zed has been uninstalled"
+    echo "Uninstall complete"
 }
 
 linux() {
@@ -98,31 +98,39 @@ linux() {
     # Remove the entire Zed directory if no installations remain
     if check_remaining_installations; then
         rm -rf "$HOME/.local/share/zed"
-        prompt_remove_preferences
+        case "${XDG_CONFIG_HOME-}" in
+            /*) config_home=$XDG_CONFIG_HOME ;;
+            *) config_home="$HOME/.config" ;;
+        esac
+        config_home=${FLATPAK_XDG_CONFIG_HOME-"$config_home"}
+        case "$config_home" in
+            /*) prompt_remove_preferences Andcode "$config_home/zedroid" ;;
+            *) echo "Skipping preferences removal for a non-absolute Flatpak configuration path." ;;
+        esac
     fi
 
     rm -rf $HOME/.zed_server
 }
 
 macos() {
-    app="Zed.app"
+    app="Andcode.app"
     db_suffix="stable"
-    app_id="dev.zed.Zed"
+    app_id="io.github.eateeer.Andcode"
     case "$channel" in
       nightly)
-        app="Zed Nightly.app"
+        app="Andcode Nightly.app"
         db_suffix="nightly"
-        app_id="dev.zed.Zed-Nightly"
+        app_id="io.github.eateeer.Andcode-Nightly"
         ;;
       preview)
-        app="Zed Preview.app"
+        app="Andcode Preview.app"
         db_suffix="preview"
-        app_id="dev.zed.Zed-Preview"
+        app_id="io.github.eateeer.Andcode-Preview"
         ;;
       dev)
-        app="Zed Dev.app"
+        app="Andcode Dev.app"
         db_suffix="dev"
-        app_id="dev.zed.Zed-Dev"
+        app_id="io.github.eateeer.Andcode-Dev"
         ;;
     esac
 
@@ -132,10 +140,12 @@ macos() {
     fi
 
     # Remove the binary symlink
-    rm -f "$HOME/.local/bin/zed"
+    if [ "$(readlink /usr/local/bin/andcode)" = "/Applications/$app/Contents/MacOS/cli" ]; then
+        rm -f /usr/local/bin/andcode
+    fi
 
     # Remove the database directory for this channel
-    rm -rf "$HOME/Library/Application Support/Zed/db/0-$db_suffix"
+    rm -rf "$HOME/Library/Application Support/Andcode/db/0-$db_suffix"
 
     # Remove app-specific files and directories
     rm -rf "$HOME/Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments/$app_id.sfl"*
@@ -144,15 +154,13 @@ macos() {
     rm -rf "$HOME/Library/Preferences/$app_id.plist"
     rm -rf "$HOME/Library/Saved Application State/$app_id.savedState"
 
-    # Remove the entire Zed directory if no installations remain
+    # Remove the entire Andcode directory if no installations remain
     if check_remaining_installations; then
-        rm -rf "$HOME/Library/Application Support/Zed"
-        rm -rf "$HOME/Library/Logs/Zed"
+        rm -rf "$HOME/Library/Application Support/Andcode"
+        rm -rf "$HOME/Library/Logs/Andcode"
 
-        prompt_remove_preferences
+        prompt_remove_preferences Andcode "$HOME/.config/zedroid"
     fi
-
-    rm -rf $HOME/.zed_server
 }
 
 main "$@"

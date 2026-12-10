@@ -1,0 +1,9 @@
+Android Studio icons (build AI-262.10968.63.2623.17128235)
+
+The SVGs in these directories are copied unmodified from the following resources:
+platform/   lib/intellij.platform.ide.jar, expui/
+kotlin/     plugins/Kotlin/lib/intellij.kotlin.base.resources.jar, org/jetbrains/kotlin/idea/icons/expui/
+android/    plugins/android/lib/artwork.jar, studio/icons/
+
+Copyright JetBrains s.r.o. and contributors, and The Android Open Source Project.
+Original per-file notices are preserved. See LICENSE-APACHE in this directory.

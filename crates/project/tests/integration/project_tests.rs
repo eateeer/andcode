@@ -4412,6 +4412,69 @@ async fn test_cancel_language_server_work(cx: &mut gpui::TestAppContext) {
     );
 }
 
+/// A project import can start before the first editor opens, then reuse the same server.
+#[gpui::test]
+async fn test_warmed_language_server_is_reused_on_open(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({"main.js": "const answer = 42;"}))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let language = js_lang();
+    let registry = project.read_with(cx, |project, _| project.languages().clone());
+    registry.add(language.clone());
+    let mut servers = registry.register_fake_lsp("JavaScript", FakeLspAdapter::default());
+    project.update(cx, |project, cx| {
+        let worktree_id = project.visible_worktrees(cx).next().unwrap().read(cx).id();
+        project.lsp_store().update(cx, |store, cx| {
+            store.warm_language_servers(
+                ProjectPath {
+                    worktree_id,
+                    path: RelPath::empty_arc(),
+                },
+                &language,
+                cx,
+            )
+        });
+    });
+    let mut server = servers.next().await.unwrap();
+    // Extension settings can refresh after startup while the project still has no open buffers.
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings.update_user_settings(cx, |settings| {
+                settings.global_lsp_settings = Some(GlobalLspSettingsContent {
+                    max_buffer_line_length: Some(20_001),
+                    ..Default::default()
+                });
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert!(
+        server
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .now_or_never()
+            .is_none()
+    );
+    let _opened = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/main.js"), cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        server
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await
+            .text_document
+            .uri
+            .as_str(),
+        uri!("file:///dir/main.js")
+    );
+    cx.run_until_parked();
+    assert!(servers.next().now_or_never().is_none());
+}
+
 #[gpui::test]
 async fn test_long_lines_disable_language_servers(cx: &mut gpui::TestAppContext) {
     init_test(cx);
@@ -13721,6 +13784,65 @@ async fn test_rename_that_also_renames_file(cx: &mut gpui::TestAppContext) {
             "buffer should be saved after the rename"
         );
     });
+}
+
+/// A blocked child directory must not delay the first match or cause it to be emitted twice.
+#[gpui::test]
+async fn test_search_streams_before_scan_completes(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"a.kt": "needle", "z": {"b.kt": "needle"}}),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [], cx).await;
+    let (release, gate) = oneshot::channel();
+    fs.before_read_dir(path!("/dir/z"), async move { gate.await.unwrap() }.boxed());
+    let tree = project
+        .update(cx, |project, cx| {
+            project.create_worktree(path!("/dir"), true, cx)
+        })
+        .await
+        .unwrap();
+    let query = SearchQuery::text(
+        "needle",
+        false,
+        true,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        None,
+    )
+    .unwrap();
+    let results = project.update(cx, |project, cx| project.search(query, cx));
+    let first = loop {
+        if let SearchResult::Buffer { buffer, .. } = results.rx.recv().await.unwrap() {
+            break buffer;
+        }
+    };
+    assert_eq!(
+        first
+            .read_with(cx, |buffer, _| buffer.file().unwrap().path().clone())
+            .as_ref(),
+        rel_path("a.kt")
+    );
+    assert!(
+        tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+            .now_or_never()
+            .is_none()
+    );
+    fs.insert_file(path!("/dir/a.kt"), b"needle again".to_vec())
+        .await;
+    release.send(()).unwrap();
+    let mut remaining = Vec::new();
+    while let Ok(result) = results.rx.recv().await {
+        if let SearchResult::Buffer { buffer, .. } = result {
+            remaining.push(buffer.read_with(cx, |buffer, _| buffer.file().unwrap().path().clone()));
+        }
+    }
+    assert_eq!(remaining, vec![rel_path("z/b.kt").into_arc()]);
 }
 
 #[gpui::test]

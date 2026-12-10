@@ -384,11 +384,9 @@ pub struct SettingsContent {
     /// Default: true
     pub auto_update: Option<bool>,
 
-    /// This base keymap settings adjusts the default keybindings in Zed to be similar
-    /// to other common code editors. By default, Zed uses its own keymap, which
-    /// corresponds to the "Zed" setting.
+    /// Selects the base key bindings. User key bindings take precedence.
     ///
-    /// Default: Zed
+    /// Default: JetBrains
     pub base_keymap: Option<BaseKeymapContent>,
 
     /// Configuration for the collab panel visual settings.
@@ -689,7 +687,7 @@ pub struct ExtensionsSettingsContent {
 
 /// Base key bindings scheme. Base keymaps can be overridden with user keymaps.
 ///
-/// Default: Zed
+/// Default: JetBrains
 #[derive(
     Copy,
     Clone,
@@ -704,9 +702,9 @@ pub struct ExtensionsSettingsContent {
     strum::VariantArray,
 )]
 pub enum BaseKeymapContent {
-    #[default]
     Zed,
     VSCode,
+    #[default]
     JetBrains,
     SublimeText,
     Atom,

@@ -83,6 +83,7 @@ pub fn release_nightly() -> Workflow {
         )
         .add_env(("CARGO_TERM_COLOR", "always"))
         .add_env(("RUST_BACKTRACE", "1"))
+        .map(|workflow| super::release::andcode_macos(workflow, Some((&check_tag, &skip))))
         .add_job(check_tag.name, check_tag.job)
         .add_job(tests.name, tests.job)
         .map(|mut workflow| {
@@ -104,7 +105,11 @@ pub fn release_nightly() -> Workflow {
 
 fn check_nightly_tag() -> (NamedJob, vars::JobOutput) {
     let step = named::bash(indoc::indoc! {r#"
-        NIGHTLY_SHA=$(git rev-parse "nightly" 2>/dev/null || echo "")
+        if [[ "$GITHUB_REPOSITORY" == eateeer/andcode ]]; then
+            NIGHTLY_SHA=$(git ls-remote --refs origin "refs/tags/nightly-$GITHUB_SHA" | cut -f1)
+        else
+            NIGHTLY_SHA=$(git rev-parse "nightly" 2>/dev/null || echo "")
+        fi
         if [ "$NIGHTLY_SHA" = "$GITHUB_SHA" ]; then
             echo "Nightly tag already points to current commit. Skipping."
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -117,7 +122,10 @@ fn check_nightly_tag() -> (NamedJob, vars::JobOutput) {
     let skip_output = vars::StepOutput::new(&step, "skip");
 
     let job = release_job(&[])
-        .runs_on(runners::LINUX_SMALL)
+        .cond(Expression::new(format!(
+            "{DEFAULT_REPOSITORY_OWNER_GUARD} || github.repository == 'eateeer/andcode'"
+        )))
+        .runs_on("ubuntu-latest")
         .timeout_minutes(5u32)
         .outputs([("skip".to_owned(), skip_output.to_string())])
         .add_step(steps::checkout_repo().with_fetch_tags())

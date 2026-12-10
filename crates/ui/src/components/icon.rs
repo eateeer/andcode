@@ -1,7 +1,7 @@
 mod decorated_icon;
 mod icon_decoration;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -135,12 +135,12 @@ pub fn git_hosting_provider_icon(provider_name: &str) -> IconName {
 enum IconSource {
     /// An SVG embedded in the Zed binary.
     Embedded(SharedString),
-    /// An image file located at the specified path.
+    /// A full-color image from the asset bundle or an external icon theme.
     ///
     /// Currently our SVG renderer is missing support for rendering polychrome SVGs.
     ///
     /// In order to support icon themes, we render the icons as images instead.
-    External(Arc<Path>),
+    Image(Resource),
     /// An SVG not embedded in the Zed binary.
     ExternalSvg(SharedString),
 }
@@ -168,14 +168,16 @@ impl Icon {
     }
 
     /// Create an icon from a path. Uses a heuristic to determine if it's embedded or external:
-    /// - Paths starting with "icons/" are treated as embedded SVGs
+    /// - Studio assets retain their original colors, other embedded SVGs use the icon tint
     /// - Other paths are treated as external raster images (from icon themes)
     pub fn from_path(path: impl Into<SharedString>) -> Self {
         let path = path.into();
-        let source = if path.starts_with("icons/") {
+        let source = if path.starts_with("icons/studio/") {
+            IconSource::Image(Resource::Embedded(path))
+        } else if path.starts_with("icons/") {
             IconSource::Embedded(path)
         } else {
-            IconSource::External(Arc::from(PathBuf::from(path.as_ref())))
+            IconSource::Image(Resource::Path(Arc::from(PathBuf::from(path.as_ref()))))
         };
         Self {
             source,
@@ -199,8 +201,8 @@ impl Icon {
     }
 
     pub fn preload(&self, cx: &mut App) {
-        if let IconSource::External(path) = &self.source {
-            drop(cx.fetch_asset::<ImgResourceLoader>(&Resource::Path(path.clone())));
+        if let IconSource::Image(resource) = &self.source {
+            drop(cx.fetch_asset::<ImgResourceLoader>(resource));
         }
     }
 
@@ -251,8 +253,8 @@ impl RenderOnce for Icon {
         let svg = match self.source {
             IconSource::Embedded(path) => svg().path(path),
             IconSource::ExternalSvg(path) => svg().external_path(path),
-            IconSource::External(path) => {
-                return img(path)
+            IconSource::Image(resource) => {
+                return img(gpui::ImageSource::Resource(resource))
                     .size(self.size)
                     .flex_none()
                     .text_color(color)

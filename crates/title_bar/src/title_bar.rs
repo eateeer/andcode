@@ -245,6 +245,15 @@ impl Render for TitleBar {
             }
         }
 
+        let tool_bar = self.workspace.upgrade().and_then(|workspace| {
+            workspace
+                .read(cx)
+                .tool_rail_layout
+                .read(cx)
+                .as_ref()
+                .map(|layout| layout.title_bar.clone())
+        });
+        let android_layout = tool_bar.is_some();
         let title_bar_settings = *TitleBarSettings::get_global(cx);
         let button_layout = title_bar_settings.button_layout;
         let is_git_enabled = ProjectSettings::get_global(cx).git.enabled.status;
@@ -370,9 +379,9 @@ impl Render for TitleBar {
                 .into_any_element(),
         );
 
-        children.push(self.render_collaborator_list(window, cx).into_any_element());
+        if !android_layout {children.push(self.render_collaborator_list(window, cx).into_any_element());}
 
-        if title_bar_settings.show_onboarding_banner {
+        if !android_layout && title_bar_settings.show_onboarding_banner {
             if let Some(banner) = &self.banner {
                 children.push(banner.clone().into_any_element())
             }
@@ -399,7 +408,8 @@ impl Render for TitleBar {
                 .pr_1()
                 .gap_1()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(self.render_call_controls(window, cx))
+                .children(tool_bar)
+                .when(!android_layout, |row| row.child(self.render_call_controls(window, cx))
                 .children(self.render_connection_status(status, cx))
                 .child(self.update_version.clone())
                 .when(
@@ -425,6 +435,7 @@ impl Render for TitleBar {
                 .when(TitleBarSettings::get_global(cx).show_user_menu, |this| {
                     this.child(self.render_user_menu_button(cx))
                 })
+                )
                 .into_any_element(),
         );
 
@@ -522,6 +533,7 @@ impl TitleBar {
                 },
             ));
         }
+        subscriptions.push(cx.observe(&workspace.tool_rail_layout, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe_button_layout_changed(window, |_, _, cx| cx.notify()));
         if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
             subscriptions.push(cx.subscribe(&trusted_worktrees, |_, _, _, cx| {

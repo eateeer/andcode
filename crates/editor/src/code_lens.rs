@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use collections::{HashMap, HashSet};
 use futures::{StreamExt as _, stream::FuturesUnordered};
-use gpui::{MouseButton, SharedString, Task, TaskExt, WeakEntity};
+use gpui::{Focusable, MouseButton, SharedString, Task, TaskExt, WeakEntity};
 use itertools::Itertools;
 use language::{BufferId, ClientCommand};
 use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
@@ -33,7 +33,13 @@ struct CodeLensLine {
 #[derive(Clone, Debug)]
 struct CodeLensItem {
     title: Option<SharedString>,
-    action: CodeAction,
+    action: LensAction,
+}
+
+#[derive(Clone, Debug)]
+enum LensAction {
+    Server(CodeAction),
+    Usages(Anchor),
 }
 
 pub(super) struct CodeLensBlock {
@@ -254,7 +260,7 @@ impl Editor {
 
                     let actions = match task.await {
                         Ok(Some(actions)) => actions,
-                        Ok(None) => return,
+                        Ok(None) => CodeLensActions::default(),
                         Err(error) => {
                             log::error!(
                                 "Failed to fetch code lenses for buffer {buffer_id:?}: {error:#}"
@@ -304,9 +310,70 @@ impl Editor {
                     position,
                     CodeLensItem {
                         title,
-                        action: action.clone(),
+                        action: LensAction::Server(action.clone()),
                     },
                 ));
+            }
+        }
+
+        if let Some(buffer) = snapshot.as_singleton()
+            && buffer.remote_id() == buffer_id
+            && buffer
+                .language()
+                .is_some_and(|language| matches!(language.name().as_ref(), "Kotlin" | "Java"))
+        {
+            // Query references on click. Asking the server for every method's count while
+            // opening a file would compete with the initial Gradle import.
+            let server_rows: HashSet<_> = all_lenses
+                .iter()
+                .map(|(anchor, _)| anchor.to_point(snapshot).row)
+                .collect();
+            for item in buffer.outline_items_containing(0..buffer.len(), false, None) {
+                let name = item.selection_range;
+                if !buffer.syntax_ancestor(name.clone()).is_some_and(|node| {
+                    matches!(
+                        node.kind(),
+                        "class_declaration"
+                            | "object_declaration"
+                            | "function_declaration"
+                            | "method_declaration"
+                            | "constructor_declaration"
+                            | "interface_declaration"
+                            | "enum_declaration"
+                            | "record_declaration"
+                    ) || match node.kind() {
+                        "variable_declarator" => node
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == "field_declaration"),
+                        "variable_declaration" | "property_declaration" => {
+                            let property = if node.kind() == "property_declaration" {
+                                Some(node)
+                            } else {
+                                node.parent()
+                                    .filter(|parent| parent.kind() == "property_declaration")
+                            };
+                            property
+                                .and_then(|property| property.parent())
+                                .is_some_and(|parent| {
+                                    matches!(parent.kind(), "class_body" | "source_file")
+                                })
+                        }
+                        _ => false,
+                    }
+                }) {
+                    continue;
+                }
+                if let Some(position) = snapshot.anchor_in_excerpt(name.start)
+                    && !server_rows.contains(&position.to_point(snapshot).row)
+                {
+                    all_lenses.push((
+                        position,
+                        CodeLensItem {
+                            title: Some("Usages".into()),
+                            action: LensAction::Usages(position),
+                        },
+                    ));
+                }
             }
         }
 
@@ -333,7 +400,7 @@ impl Editor {
             let new_all_pending = new_line
                 .items
                 .iter()
-                .all(|item| item.title.is_none() && !item.action.resolved);
+                .all(|item| displayed_title(item).is_none());
             let old_has_rendered = old
                 .line
                 .items
@@ -590,18 +657,23 @@ impl Editor {
 fn rendered_text_matches(a: &CodeLensLine, b: &CodeLensLine) -> bool {
     a.indent_column == b.indent_column
         && a.items.len() == b.items.len()
-        && a.items
-            .iter()
-            .zip(&b.items)
-            .all(|(x, y)| displayed_title(x) == displayed_title(y))
+        && a.items.iter().zip(&b.items).all(|(x, y)| {
+            displayed_title(x) == displayed_title(y)
+                && match (&x.action, &y.action) {
+                    (LensAction::Usages(left), LensAction::Usages(right)) => left == right,
+                    (LensAction::Server(_), LensAction::Server(_)) => true,
+                    _ => false,
+                }
+        })
 }
 
 /// Text rendered for a code lens item, or `None` if it should not render
 /// (placeholder while resolve is in flight).
 fn displayed_title(item: &CodeLensItem) -> Option<&SharedString> {
-    item.title
-        .as_ref()
-        .or_else(|| item.action.resolved.then_some(&EMPTY_LENS_FALLBACK_TITLE))
+    item.title.as_ref().or_else(|| {
+        matches!(&item.action, LensAction::Server(action) if action.resolved)
+            .then_some(&EMPTY_LENS_FALLBACK_TITLE)
+    })
 }
 
 fn group_lenses_by_row(
@@ -668,7 +740,10 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
                     .text_color(code_lens_color)
                     .child(title.clone())
                     .when_some(action, |code_lens_div, action| {
-                        let position = line.position;
+                        let position = match &action {
+                            LensAction::Server(_) => line.position,
+                            LensAction::Usages(anchor) => *anchor,
+                        };
                         let editor_handle = editor.clone();
 
                         code_lens_div
@@ -693,6 +768,17 @@ fn build_code_lens_renderer(line: CodeLensLine, editor: WeakEntity<Editor>) -> R
                                                 },
                                             );
 
+                                            let LensAction::Server(action) = &action else {
+                                                let focus = editor.focus_handle(cx);
+                                                window.defer(cx, move |window, cx| {
+                                                    focus.dispatch_action(
+                                                        &crate::FindAllReferences::default(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                                return;
+                                            };
                                             let action = action.clone();
                                             if let Some(workspace) = editor.workspace() {
                                                 if try_handle_client_command(

@@ -131,6 +131,82 @@ pub(crate) fn release() -> Workflow {
         .add_job(release_compliance.name, release_compliance.job)
         .add_job(auto_release_preview.name, auto_release_preview.job)
         .add_job(push_slack_notification.name, push_slack_notification.job)
+        .map(|workflow| andcode_macos(workflow, None))
+}
+
+/// Fork releases use GitHub-hosted builders and the current repository's workflow token.
+pub(crate) fn andcode_macos(
+    mut workflow: Workflow,
+    nightly_check: Option<(&NamedJob, &JobOutput)>,
+) -> Workflow {
+    let mut guard = "github.repository == 'eateeer/andcode'".to_owned();
+    if let Some((_, skip)) = nightly_check {
+        guard.push_str(&format!(" && {} != 'true'", skip.expr()));
+    }
+    let channel = if nightly_check.is_some() {
+        "nightly"
+    } else {
+        "${{ endsWith(github.ref_name, '-pre') && 'preview' || 'stable' }}"
+    };
+    let mut build_jobs = Vec::new();
+    for (arch, asset) in [
+        (Arch::AARCH64, assets::MAC_AARCH64),
+        (Arch::X86_64, assets::MAC_X86_64),
+    ] {
+        let target = Platform::Mac.target_triple(arch);
+        let name = format!("andcode_macos_{arch}");
+        let build = Job::default()
+            .cond(Expression::new(&guard))
+            .when_some(nightly_check, |job, (check, _)| {
+                job.needs([check.name.clone()])
+            })
+            .runs_on("macos-26")
+            .add_step(steps::checkout_repo())
+            .add_step(named::bash("xcodebuild -downloadComponent MetalToolchain"))
+            .add_step(
+                named::bash(format!(
+                    "echo \"$CHANNEL\" > crates/zed/RELEASE_CHANNEL\n./script/bundle-mac {target}"
+                ))
+                .add_env(("CHANNEL", channel)),
+            )
+            .add_step(upload_artifact(&format!("target/{target}/release/{asset}")));
+        build_jobs.push(name.clone());
+        workflow = workflow.add_job(name, build);
+    }
+
+    let publish = Job::default()
+        .needs(build_jobs)
+        .runs_on("ubuntu-latest")
+        .permissions(Permissions::default().contents(Level::Write))
+        .add_step(download_workflow_artifacts())
+        .add_step(named::bash(indoc::indoc! {r#"
+            tag="$GITHUB_REF_NAME"
+            flags=(--verify-tag)
+            if [[ "$CHANNEL" == nightly ]]; then
+                tag="nightly-$GITHUB_SHA"
+                flags=(--target "$GITHUB_SHA" --prerelease)
+            elif [[ "$CHANNEL" == preview ]]; then
+                flags+=(--prerelease)
+            fi
+            assets=("artifacts/$ARM_DMG/$ARM_DMG" "artifacts/$INTEL_DMG/$INTEL_DMG")
+            for asset in "${assets[@]}"; do test -s "$asset"; done
+            if ! draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+                gh release create "$tag" --draft --title "Andcode $tag" --generate-notes "${flags[@]}"
+            elif [[ "$draft" == false ]]; then
+                echo "Release $tag is already published."
+                exit 0
+            fi
+            gh release upload "$tag" "${assets[@]}" --clobber
+            if [[ "$CHANNEL" == nightly ]]; then
+                gh release edit "$tag" --draft=false
+            fi
+        "#})
+        .add_env(("CHANNEL", channel))
+        .add_env(("ARM_DMG", assets::MAC_AARCH64))
+        .add_env(("INTEL_DMG", assets::MAC_X86_64))
+        .add_env(("GH_REPO", "${{ github.repository }}"))
+        .add_env(("GH_TOKEN", vars::GITHUB_TOKEN)));
+    workflow.add_job("andcode_release", publish)
 }
 
 pub(crate) struct ReleaseBundleJobs {
@@ -215,7 +291,7 @@ pub(crate) const COMPLIANCE_REPORT_PATH: &str = "compliance-report-${GITHUB_REF_
 pub(crate) const COMPLIANCE_REPORT_ARTIFACT_PATH: &str =
     "compliance-report-${{ github.ref_name }}.md";
 pub(crate) const COMPLIANCE_STEP_ID: &str = "run-compliance-check";
-const NEEDS_REVIEW_PULLS_URL: &str = "https://github.com/zed-industries/zed/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22";
+const NEEDS_REVIEW_PULLS_URL: &str = "https://github.com/$GITHUB_REPOSITORY/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22";
 
 pub(crate) enum ComplianceContext {
     Release { non_blocking_outcome: JobOutput },
@@ -370,7 +446,7 @@ fn validate_release_assets(deps: &[&NamedJob]) -> NamedJob {
         EXPECTED_ASSETS='{expected_assets_json}'
         TAG="$GITHUB_REF_NAME"
 
-        ACTUAL_ASSETS=$(gh release view "$TAG" --repo=zed-industries/zed --json assets -q '[.assets[].name]')
+        ACTUAL_ASSETS=$(gh release view "$TAG" --repo=$GITHUB_REPOSITORY --json assets -q '[.assets[].name]')
 
         MISSING_ASSETS=$(echo "$EXPECTED_ASSETS" | jq -r --argjson actual "$ACTUAL_ASSETS" '. - $actual | .[]')
 
@@ -446,7 +522,7 @@ fn auto_release_preview(deps: &[&NamedJob]) -> (NamedJob, JobOutput) {
             fi
 
             if [[ "$should_release" == "true" ]]; then
-                gh release edit "$tag" --repo=zed-industries/zed --draft=false
+                gh release edit "$tag" --repo=$GITHUB_REPOSITORY --draft=false
                 release_published=true
             fi
 
@@ -511,7 +587,7 @@ fn upload_release_assets(deps: &[&NamedJob], bundle: &ReleaseBundleJobs) -> Name
             .add_step(steps::script("ls -lR ./artifacts"))
             .add_step(prep_release_artifacts())
             .add_step(
-                steps::script("gh release upload \"$GITHUB_REF_NAME\" --repo=zed-industries/zed release-artifacts/*")
+                steps::script("gh release upload \"$GITHUB_REF_NAME\" --repo=$GITHUB_REPOSITORY release-artifacts/*")
                     .add_env(("GITHUB_TOKEN", vars::GITHUB_TOKEN)),
             ),
     )
@@ -624,7 +700,7 @@ pub(crate) fn push_release_update_notification(
         if [ "$DRAFT_RESULT" == "failure" ]; then
             echo "❌ Draft release creation failed for $TAG: $RUN_URL"
         else
-            RELEASE_URL=$(gh release view "$TAG" --repo=zed-industries/zed --json url -q '.url')
+            RELEASE_URL=$(gh release view "$TAG" --repo=$GITHUB_REPOSITORY --json url -q '.url')
             if [ "$UPLOAD_RESULT" == "failure" ]; then
                 echo "❌ Release asset upload failed for $TAG: $RELEASE_URL"
             elif [ "$UPLOAD_RESULT" == "cancelled" ] || [ "$UPLOAD_RESULT" == "skipped" ]; then
@@ -672,7 +748,7 @@ pub(crate) fn push_release_update_notification(
 
     let mut job = dependant_job(&all_deps)
         .runs_on(runners::LINUX_SMALL)
-        .cond(Expression::new("always()"));
+        .cond(steps::repository_owner_guard_expression(true));
 
     for step in notify_slack(MessageType::Evaluated {
         script: notification_script,
@@ -688,7 +764,10 @@ pub(crate) fn notify_on_failure(deps: &[&NamedJob]) -> NamedJob {
 
     let mut job = dependant_job(deps)
         .runs_on(runners::LINUX_SMALL)
-        .cond(Expression::new("failure()"));
+        .cond(Expression::new(format!(
+            "{} && failure()",
+            steps::DEFAULT_REPOSITORY_OWNER_GUARD
+        )));
 
     for step in notify_slack(MessageType::Static(failure_message)) {
         job = job.add_step(step);

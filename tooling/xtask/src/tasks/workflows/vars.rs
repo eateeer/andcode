@@ -371,8 +371,8 @@ impl serde::Serialize for WorkflowSecret {
 
 pub mod assets {
     // NOTE: these asset names also exist in the zed.dev codebase.
-    pub const MAC_AARCH64: &str = "Zed-aarch64.dmg";
-    pub const MAC_X86_64: &str = "Zed-x86_64.dmg";
+    pub const MAC_AARCH64: &str = "Andcode-aarch64.dmg";
+    pub const MAC_X86_64: &str = "Andcode-x86_64.dmg";
     pub const LINUX_AARCH64: &str = "zed-linux-aarch64.tar.gz";
     pub const LINUX_X86_64: &str = "zed-linux-x86_64.tar.gz";
     pub const BWRAP_LINUX_AARCH64: &str = "bwrap-linux-aarch64.gz";

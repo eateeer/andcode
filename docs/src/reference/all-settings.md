@@ -546,7 +546,7 @@ Note that a save will be triggered when an unsaved tab is closed, even if this i
 
 - Description: Base key bindings scheme. Base keymaps can be overridden with user keymaps.
 - Setting: `base_keymap`
-- Default: `Zed`
+- Default: `JetBrains`
 
 **Options**
 
@@ -3728,7 +3728,7 @@ Inherited patterns are inserted at `"..."`, and duplicates keep their first occu
 
 - Description: The icon theme setting can be specified in two forms - either as the name of an icon theme or as an object containing the `mode`, `dark`, and `light` icon themes for files/folders inside Zed.
 - Setting: `icon_theme`
-- Default: `Zed (Default)`
+- Default: `Android Studio`
 
 ### Icon Theme Object
 
@@ -3740,8 +3740,8 @@ Inherited patterns are inserted at `"..."`, and duplicates keep their first occu
 {
   "icon_theme": {
     "mode": "system",
-    "dark": "Zed (Default)",
-    "light": "Zed (Default)"
+    "dark": "Android Studio",
+    "light": "Android Studio"
   }
 }
 ```
@@ -3760,8 +3760,8 @@ Inherited patterns are inserted at `"..."`, and duplicates keep their first occu
 {
   "icon_theme": {
     "mode": "dark",
-    "dark": "Zed (Default)",
-    "light": "Zed (Default)"
+    "dark": "Android Studio",
+    "light": "Android Studio"
   }
 }
 ```
@@ -3772,8 +3772,8 @@ Inherited patterns are inserted at `"..."`, and duplicates keep their first occu
 {
   "icon_theme": {
     "mode": "light",
-    "dark": "Zed (Default)",
-    "light": "Zed (Default)"
+    "dark": "Android Studio",
+    "light": "Android Studio"
   }
 }
 ```
@@ -3784,8 +3784,8 @@ Inherited patterns are inserted at `"..."`, and duplicates keep their first occu
 {
   "icon_theme": {
     "mode": "system",
-    "dark": "Zed (Default)",
-    "light": "Zed (Default)"
+    "dark": "Android Studio",
+    "light": "Android Studio"
   }
 }
 ```
@@ -3794,7 +3794,7 @@ Inherited patterns are inserted at `"..."`, and duplicates keep their first occu
 
 - Description: The name of the dark icon theme.
 - Setting: `dark`
-- Default: `Zed (Default)`
+- Default: `Android Studio`
 
 **Options**
 
@@ -3804,7 +3804,7 @@ Run the {#action icon_theme_selector::Toggle} action in the command palette to s
 
 - Description: The name of the light icon theme.
 - Setting: `light`
-- Default: `Zed (Default)`
+- Default: `Android Studio`
 
 **Options**
 

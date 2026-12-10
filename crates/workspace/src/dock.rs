@@ -375,7 +375,7 @@ pub struct PanelSizeState {
 struct PanelEntry {
     panel: Arc<dyn PanelHandle>,
     size_state: PanelSizeState,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 pub struct PanelButtons {
@@ -620,78 +620,84 @@ impl Dock {
         &mut self,
         panel: Entity<T>,
         workspace: WeakEntity<Workspace>,
+        layout: &Entity<Option<crate::ToolRailLayout>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let update_position = {
+            let workspace = workspace.clone();
+            let panel = panel.clone();
+            let layout = layout.clone();
+            move |this: &mut Dock, window: &mut Window, cx: &mut Context<Dock>| {
+                let new_position = panel.read(cx).position(window, cx);
+                if new_position == this.position {
+                    return;
+                }
+
+                let Ok(new_dock) = workspace.update(cx, |workspace, cx| {
+                    if panel.is_zoomed(window, cx) {
+                        workspace.zoomed_position = Some(new_position);
+                    }
+                    match new_position {
+                        DockPosition::Left => &workspace.left_dock,
+                        DockPosition::Bottom => &workspace.bottom_dock,
+                        DockPosition::Right => &workspace.right_dock,
+                    }
+                    .clone()
+                }) else {
+                    return;
+                };
+
+                let panel_id = Entity::entity_id(&panel);
+                let was_visible = this.is_open()
+                    && this
+                        .visible_panel()
+                        .is_some_and(|active_panel| active_panel.panel_id() == panel_id);
+                let size_state = this
+                    .panel_entries
+                    .iter()
+                    .find(|entry| entry.panel.panel_id() == panel_id)
+                    .map(|entry| entry.size_state)
+                    .unwrap_or_default();
+
+                let previous_axis = this.position.axis();
+                let next_axis = new_position.axis();
+                let size_state = if previous_axis == next_axis {
+                    size_state
+                } else {
+                    PanelSizeState::default()
+                };
+
+                if !this.remove_panel(&panel, window, cx) {
+                    // Panel was already moved from this dock
+                    return;
+                }
+
+                new_dock.update(cx, |new_dock, cx| {
+                    let index =
+                        new_dock.add_panel(panel.clone(), workspace.clone(), &layout, window, cx);
+                    if let Some(added_panel) = new_dock.panel_for_id(panel_id).cloned() {
+                        new_dock.set_panel_size_state(added_panel.as_ref(), size_state, cx);
+                    }
+                    if was_visible {
+                        new_dock.set_open(true, window, cx);
+                        new_dock.activate_panel(index, window, cx);
+                    }
+                });
+
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.serialize_workspace(window, cx);
+                    })
+                    .ok();
+            }
+        };
         let subscriptions = [
             cx.observe(&panel, |_, _, cx| cx.notify()),
-            cx.observe_global_in::<SettingsStore>(window, {
-                let workspace = workspace.clone();
-                let panel = panel.clone();
-
-                move |this, window, cx| {
-                    let new_position = panel.read(cx).position(window, cx);
-                    if new_position == this.position {
-                        return;
-                    }
-
-                    let Ok(new_dock) = workspace.update(cx, |workspace, cx| {
-                        if panel.is_zoomed(window, cx) {
-                            workspace.zoomed_position = Some(new_position);
-                        }
-                        match new_position {
-                            DockPosition::Left => &workspace.left_dock,
-                            DockPosition::Bottom => &workspace.bottom_dock,
-                            DockPosition::Right => &workspace.right_dock,
-                        }
-                        .clone()
-                    }) else {
-                        return;
-                    };
-
-                    let panel_id = Entity::entity_id(&panel);
-                    let was_visible = this.is_open()
-                        && this
-                            .visible_panel()
-                            .is_some_and(|active_panel| active_panel.panel_id() == panel_id);
-                    let size_state = this
-                        .panel_entries
-                        .iter()
-                        .find(|entry| entry.panel.panel_id() == panel_id)
-                        .map(|entry| entry.size_state)
-                        .unwrap_or_default();
-
-                    let previous_axis = this.position.axis();
-                    let next_axis = new_position.axis();
-                    let size_state = if previous_axis == next_axis {
-                        size_state
-                    } else {
-                        PanelSizeState::default()
-                    };
-
-                    if !this.remove_panel(&panel, window, cx) {
-                        // Panel was already moved from this dock
-                        return;
-                    }
-
-                    new_dock.update(cx, |new_dock, cx| {
-                        let index =
-                            new_dock.add_panel(panel.clone(), workspace.clone(), window, cx);
-                        if let Some(added_panel) = new_dock.panel_for_id(panel_id).cloned() {
-                            new_dock.set_panel_size_state(added_panel.as_ref(), size_state, cx);
-                        }
-                        if was_visible {
-                            new_dock.set_open(true, window, cx);
-                            new_dock.activate_panel(index, window, cx);
-                        }
-                    });
-
-                    workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.serialize_workspace(window, cx);
-                        })
-                        .ok();
-                }
+            cx.observe_global_in::<SettingsStore>(window, update_position.clone()),
+            cx.observe_in(layout, window, move |dock, _, window, cx| {
+                update_position(dock, window, cx);
+                cx.notify();
             }),
             {
                 let panel = panel.clone();
@@ -1393,11 +1399,21 @@ impl Render for PanelButtons {
 
         let dock_entity = self.dock.clone();
         let workspace = dock.workspace.clone();
+        let workspace_handle = workspace.upgrade();
+        let layout = workspace_handle
+            .as_ref()
+            .and_then(|workspace| workspace.read(cx).tool_rail_layout.read(cx).as_ref());
         let mut buttons: Vec<_> = dock
             .panel_entries
             .iter()
             .enumerate()
             .filter_map(|(i, entry)| {
+                if layout
+                    .and_then(|layout| layout.panel_position(entry.panel.persistent_name()))
+                    .is_some()
+                {
+                    return None;
+                }
                 let icon = entry.panel.icon(window, cx)?;
                 let icon_tooltip = entry
                     .panel

@@ -348,6 +348,11 @@ impl GlobalTheme {
 
     /// Returns the active icon theme.
     pub fn icon_theme(cx: &App) -> &Arc<IconTheme> {
-        &cx.global::<Self>().icon_theme
+        let active = cx.global::<Self>();
+        if active.icon_theme.name == STUDIO_ICON_THEME_NAME {
+            studio_icon_theme(active.theme.appearance())
+        } else {
+            &active.icon_theme
+        }
     }
 }

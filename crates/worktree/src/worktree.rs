@@ -2128,7 +2128,17 @@ impl LocalWorktree {
         entry_id: ProjectEntryId,
         cx: &Context<Worktree>,
     ) -> Option<Task<Result<()>>> {
-        let path = self.entry_for_id(entry_id)?.path.clone();
+        let entry = self.entry_for_id(entry_id)?;
+        // Native watchers already refresh loaded directories. Keep the explicit refresh for
+        // deferred/polling watchers and directories that have not been discovered yet.
+        if entry.kind == EntryKind::Dir
+            && self.scanning_enabled
+            && !self.force_defer_watch
+            && !self.fs.requires_poll_watcher(self.abs_path().as_ref())
+        {
+            return Some(Task::ready(Ok(())));
+        }
+        let path = entry.path.clone();
         let mut refresh = self.refresh_entries_for_paths(vec![path]);
         Some(cx.background_spawn(async move {
             refresh.next().await;
@@ -5484,10 +5494,15 @@ impl BackgroundScanner {
                                 // Recursively load directories from the file system.
                                 job = scan_jobs_rx.recv().fuse() => {
                                     let Ok(job) = job else { break };
-                                    if let Err(err) = self.scan_dir(&job).await
-                                        && job.path.is_empty() {
-                                            log::error!("error scanning directory {:?}: {}", job.abs_path, err);
+                                    let result = self.scan_dir(&job).await;
+                                    if job.path.is_empty() {
+                                        if let Err(err) = result {
+                                            log::error!("error scanning directory {:?}: {err:#}", job.abs_path);
+                                        } else if enable_progress_updates {
+                                            // Publish the top level even when a slow subtree ties up a scan worker.
+                                            self.send_status_update(true, SmallVec::new(), &[]).await;
                                         }
+                                    }
                                 }
                             }
                         }
@@ -6519,8 +6534,9 @@ impl BackgroundScanner {
         entry: &Entry,
         in_repo: bool,
     ) -> bool {
-        let beyond_scan_depth =
-            !in_repo && is_beyond_scan_depth(self.settings.file_scan_depth, &entry.path);
+        let beyond_scan_depth = !in_repo
+            && is_beyond_scan_depth(self.settings.file_scan_depth, &entry.path)
+            && !is_gradle_source_directory(&state.snapshot, &entry.path);
         let scannable = state.scanning_enabled
             && (!entry.is_external
                 || self.settings.scan_symlinks == settings::ScanSymlinksSetting::Always)
@@ -6766,6 +6782,22 @@ fn build_diff(
     }
 
     changes.into()
+}
+
+/// Package depth in a Gradle source set is unrelated to the cost of scanning unrelated directories.
+fn is_gradle_source_directory(snapshot: &Snapshot, path: &RelPath) -> bool {
+    path.ancestors()
+        .filter(|ancestor| ancestor.file_name() == Some("src"))
+        .filter_map(RelPath::parent)
+        .any(|module| {
+            ["build.gradle", "build.gradle.kts"].iter().any(|name| {
+                RelPath::from_unix_str(name).is_ok_and(|script| {
+                    snapshot
+                        .entry_for_path(&module.join(script))
+                        .is_some_and(Entry::is_file)
+                })
+            })
+        })
 }
 
 fn is_beyond_scan_depth(file_scan_depth: Option<u32>, path: &RelPath) -> bool {

@@ -2919,7 +2919,12 @@ impl Pane {
 
         let capability = item.capability(cx);
         let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
+        let inset = self
+            .workspace
+            .upgrade()
+            .is_some_and(|workspace| workspace.read(cx).tool_rail_layout.read(cx).is_some());
         let tab = Tab::new(ix)
+            .inset(inset)
             .position(if is_first_item {
                 TabPosition::First
             } else if is_last_item {

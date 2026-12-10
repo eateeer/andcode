@@ -128,7 +128,7 @@
       "ctrl-alt-n": "file_finder::Toggle",
       "ctrl-n": "project_symbols::Toggle",
       "ctrl-shift-a": "command_palette::Toggle",
-      "shift shift": "command_palette::Toggle",
+      "shift shift": "android::SearchEverywhere",
       "ctrl-alt-shift-n": "project_symbols::Toggle",
       "alt-0": "git_panel::ToggleFocus",
       "alt-1": "project_panel::ToggleFocus",
@@ -231,5 +231,9 @@
       "ctrl-alt-h": "call_hierarchy::ToggleDirection",
       "ctrl-k": null,
     },
+  },
+  {
+    "context": "android_workspace || (android_workspace > Editor) || (android_workspace > ProjectPanel)",
+    "bindings": { "shift-f10": "android::Run" },
   },
 ]

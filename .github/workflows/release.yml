@@ -360,7 +360,7 @@ jobs:
             MESSAGE=$(printf "%s\n\nReport: %s" "$STATUS" "$ARTIFACT_URL")
         else
             STATUS="❌ Preliminary compliance check failed (but this can still be fixed while the builds are running!) for $COMPLIANCE_TAG"
-            MESSAGE=$(printf "%s\n\nReport: %s\nPRs needing review: %s" "$STATUS" "$ARTIFACT_URL" "https://github.com/zed-industries/zed/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22")
+            MESSAGE=$(printf "%s\n\nReport: %s\nPRs needing review: %s" "$STATUS" "$ARTIFACT_URL" "https://github.com/$GITHUB_REPOSITORY/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22")
         fi
 
         curl -X POST -H 'Content-type: application/json' \
@@ -589,8 +589,8 @@ jobs:
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
-        name: Zed-aarch64.dmg
-        path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+        name: Andcode-aarch64.dmg
+        path: target/aarch64-apple-darwin/release/Andcode-aarch64.dmg
         if-no-files-found: error
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -652,8 +652,8 @@ jobs:
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
-        name: Zed-x86_64.dmg
-        path: target/x86_64-apple-darwin/release/Zed-x86_64.dmg
+        name: Andcode-x86_64.dmg
+        path: target/x86_64-apple-darwin/release/Andcode-x86_64.dmg
         if-no-files-found: error
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
@@ -783,8 +783,8 @@ jobs:
       run: |-
         mkdir -p release-artifacts/
 
-        mv ./artifacts/Zed-aarch64.dmg/Zed-aarch64.dmg release-artifacts/Zed-aarch64.dmg
-        mv ./artifacts/Zed-x86_64.dmg/Zed-x86_64.dmg release-artifacts/Zed-x86_64.dmg
+        mv ./artifacts/Andcode-aarch64.dmg/Andcode-aarch64.dmg release-artifacts/Andcode-aarch64.dmg
+        mv ./artifacts/Andcode-x86_64.dmg/Andcode-x86_64.dmg release-artifacts/Andcode-x86_64.dmg
         mv ./artifacts/zed-linux-aarch64.tar.gz/zed-linux-aarch64.tar.gz release-artifacts/zed-linux-aarch64.tar.gz
         mv ./artifacts/zed-linux-x86_64.tar.gz/zed-linux-x86_64.tar.gz release-artifacts/zed-linux-x86_64.tar.gz
         mv ./artifacts/bwrap-linux-aarch64.gz/bwrap-linux-aarch64.gz release-artifacts/bwrap-linux-aarch64.gz
@@ -797,8 +797,8 @@ jobs:
         mv ./artifacts/zed-remote-server-linux-x86_64.gz/zed-remote-server-linux-x86_64.gz release-artifacts/zed-remote-server-linux-x86_64.gz
         mv ./artifacts/zed-remote-server-windows-aarch64.zip/zed-remote-server-windows-aarch64.zip release-artifacts/zed-remote-server-windows-aarch64.zip
         mv ./artifacts/zed-remote-server-windows-x86_64.zip/zed-remote-server-windows-x86_64.zip release-artifacts/zed-remote-server-windows-x86_64.zip
-    - name: gh release upload "$GITHUB_REF_NAME" --repo=zed-industries/zed release-artifacts/*
-      run: gh release upload "$GITHUB_REF_NAME" --repo=zed-industries/zed release-artifacts/*
+    - name: gh release upload "$GITHUB_REF_NAME" --repo=$GITHUB_REPOSITORY release-artifacts/*
+      run: gh release upload "$GITHUB_REF_NAME" --repo=$GITHUB_REPOSITORY release-artifacts/*
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   validate_release_assets:
@@ -810,10 +810,10 @@ jobs:
     steps:
     - name: release::validate_release_assets
       run: |
-        EXPECTED_ASSETS='["Zed-aarch64.dmg", "Zed-x86_64.dmg", "zed-linux-aarch64.tar.gz", "zed-linux-x86_64.tar.gz", "bwrap-linux-aarch64.gz", "bwrap-linux-x86_64.gz", "Zed-x86_64.exe", "Zed-aarch64.exe", "zed-remote-server-macos-aarch64.gz", "zed-remote-server-macos-x86_64.gz", "zed-remote-server-linux-aarch64.gz", "zed-remote-server-linux-x86_64.gz", "zed-remote-server-windows-aarch64.zip", "zed-remote-server-windows-x86_64.zip"]'
+        EXPECTED_ASSETS='["Andcode-aarch64.dmg", "Andcode-x86_64.dmg", "zed-linux-aarch64.tar.gz", "zed-linux-x86_64.tar.gz", "bwrap-linux-aarch64.gz", "bwrap-linux-x86_64.gz", "Zed-x86_64.exe", "Zed-aarch64.exe", "zed-remote-server-macos-aarch64.gz", "zed-remote-server-macos-x86_64.gz", "zed-remote-server-linux-aarch64.gz", "zed-remote-server-linux-x86_64.gz", "zed-remote-server-windows-aarch64.zip", "zed-remote-server-windows-x86_64.zip"]'
         TAG="$GITHUB_REF_NAME"
 
-        ACTUAL_ASSETS=$(gh release view "$TAG" --repo=zed-industries/zed --json assets -q '[.assets[].name]')
+        ACTUAL_ASSETS=$(gh release view "$TAG" --repo=$GITHUB_REPOSITORY --json assets -q '[.assets[].name]')
 
         MISSING_ASSETS=$(echo "$EXPECTED_ASSETS" | jq -r --argjson actual "$ACTUAL_ASSETS" '. - $actual | .[]')
 
@@ -866,7 +866,7 @@ jobs:
             MESSAGE=$(printf "%s\n\nReport: %s" "$STATUS" "$ARTIFACT_URL")
         else
             STATUS="❌ Compliance check failed for $COMPLIANCE_TAG"
-            MESSAGE=$(printf "%s\n\nReport: %s\nPRs needing review: %s" "$STATUS" "$ARTIFACT_URL" "https://github.com/zed-industries/zed/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22")
+            MESSAGE=$(printf "%s\n\nReport: %s\nPRs needing review: %s" "$STATUS" "$ARTIFACT_URL" "https://github.com/$GITHUB_REPOSITORY/pulls?q=is%3Apr+is%3Aclosed+label%3A%22PR+state%3Aneeds+review%22")
         fi
 
         curl -X POST -H 'Content-type: application/json' \
@@ -929,7 +929,7 @@ jobs:
         fi
 
         if [[ "$should_release" == "true" ]]; then
-            gh release edit "$tag" --repo=zed-industries/zed --draft=false
+            gh release edit "$tag" --repo=$GITHUB_REPOSITORY --draft=false
             release_published=true
         fi
 
@@ -960,7 +960,7 @@ jobs:
     - bundle_mac_x86_64
     - bundle_windows_aarch64
     - bundle_windows_x86_64
-    if: always()
+    if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions') && always()
     runs-on: namespace-profile-2x4-ubuntu-2404
     steps:
     - id: generate-webhook-message
@@ -969,7 +969,7 @@ jobs:
         MESSAGE=$(if [ "$DRAFT_RESULT" == "failure" ]; then
             echo "❌ Draft release creation failed for $TAG: $RUN_URL"
         else
-            RELEASE_URL=$(gh release view "$TAG" --repo=zed-industries/zed --json url -q '.url')
+            RELEASE_URL=$(gh release view "$TAG" --repo=$GITHUB_REPOSITORY --json url -q '.url')
             if [ "$UPLOAD_RESULT" == "failure" ]; then
                 echo "❌ Release asset upload failed for $TAG: $RELEASE_URL"
             elif [ "$UPLOAD_RESULT" == "cancelled" ] || [ "$UPLOAD_RESULT" == "skipped" ]; then
@@ -1049,6 +1049,90 @@ jobs:
       env:
         SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK_WORKFLOW_FAILURES }}
         SLACK_MESSAGE: ${{ steps.generate-webhook-message.outputs.message }}
+  andcode_macos_aarch64:
+    if: github.repository == 'eateeer/andcode'
+    runs-on: macos-26
+    steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+    - name: release::andcode_macos
+      run: xcodebuild -downloadComponent MetalToolchain
+    - name: release::andcode_macos
+      run: |-
+        echo "$CHANNEL" > crates/zed/RELEASE_CHANNEL
+        ./script/bundle-mac aarch64-apple-darwin
+      env:
+        CHANNEL: ${{ endsWith(github.ref_name, '-pre') && 'preview' || 'stable' }}
+    - name: run_bundling::upload_artifact
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: Andcode-aarch64.dmg
+        path: target/aarch64-apple-darwin/release/Andcode-aarch64.dmg
+        if-no-files-found: error
+  andcode_macos_x86_64:
+    if: github.repository == 'eateeer/andcode'
+    runs-on: macos-26
+    steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
+    - name: release::andcode_macos
+      run: xcodebuild -downloadComponent MetalToolchain
+    - name: release::andcode_macos
+      run: |-
+        echo "$CHANNEL" > crates/zed/RELEASE_CHANNEL
+        ./script/bundle-mac x86_64-apple-darwin
+      env:
+        CHANNEL: ${{ endsWith(github.ref_name, '-pre') && 'preview' || 'stable' }}
+    - name: run_bundling::upload_artifact
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: Andcode-x86_64.dmg
+        path: target/x86_64-apple-darwin/release/Andcode-x86_64.dmg
+        if-no-files-found: error
+  andcode_release:
+    needs:
+    - andcode_macos_aarch64
+    - andcode_macos_x86_64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: release::download_workflow_artifacts
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        path: ./artifacts/
+    - name: release::andcode_macos
+      run: |
+        tag="$GITHUB_REF_NAME"
+        flags=(--verify-tag)
+        if [[ "$CHANNEL" == nightly ]]; then
+            tag="nightly-$GITHUB_SHA"
+            flags=(--target "$GITHUB_SHA" --prerelease)
+        elif [[ "$CHANNEL" == preview ]]; then
+            flags+=(--prerelease)
+        fi
+        assets=("artifacts/$ARM_DMG/$ARM_DMG" "artifacts/$INTEL_DMG/$INTEL_DMG")
+        for asset in "${assets[@]}"; do test -s "$asset"; done
+        if ! draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            gh release create "$tag" --draft --title "Andcode $tag" --generate-notes "${flags[@]}"
+        elif [[ "$draft" == false ]]; then
+            echo "Release $tag is already published."
+            exit 0
+        fi
+        gh release upload "$tag" "${assets[@]}" --clobber
+        if [[ "$CHANNEL" == nightly ]]; then
+            gh release edit "$tag" --draft=false
+        fi
+      env:
+        CHANNEL: ${{ endsWith(github.ref_name, '-pre') && 'preview' || 'stable' }}
+        ARM_DMG: Andcode-aarch64.dmg
+        INTEL_DMG: Andcode-x86_64.dmg
+        GH_REPO: ${{ github.repository }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref_name }}-${{ github.ref_name == 'main' && github.sha || 'anysha' }}
   cancel-in-progress: true

@@ -1,0 +1,21 @@
+// The Android plugin lives in each project's classloader, outside the init script classpath.
+gradle.beforeProject { project ->
+    project.pluginManager.withPlugin('com.android.application') {
+        def variants = []
+        def plugin = project.plugins.getPlugin('com.android.application')
+        def artifact = plugin.class.classLoader.loadClass('com.android.build.api.artifact.SingleArtifact$APK').INSTANCE
+        project.androidComponents.onVariants(project.androidComponents.selector().all()) { variant ->
+            variants << [variant.name, variant.artifacts.get(artifact), variant.debuggable, variant.applicationId]
+        }
+        project.tasks.register('zedroidApplicationVariants') {
+            doLast {
+                variants.each { name, directory, debuggable, applicationId ->
+                    println('ZEDROID_VARIANT ' + groovy.json.JsonOutput.toJson([
+                        module: project.path, name: name, directory: directory.get().asFile.absolutePath,
+                        debuggable: debuggable, applicationId: applicationId.get()
+                    ]))
+                }
+            }
+        }
+    }
+}

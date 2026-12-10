@@ -140,6 +140,7 @@ impl State {
 }
 
 pub struct ProjectPanel {
+    tool_rail_layout: Entity<Option<workspace::ToolRailLayout>>,
     project: Entity<Project>,
     fs: Arc<dyn Fs>,
     focus_handle: FocusHandle,
@@ -891,6 +892,8 @@ impl ProjectPanel {
             .detach();
 
             let scroll_handle = UniformListScrollHandle::new();
+            cx.observe(&workspace.tool_rail_layout, |_, _, cx| cx.notify())
+                .detach();
             let weak_project_panel = cx.weak_entity();
             let mut this = Self {
                 project: project.clone(),
@@ -906,6 +909,7 @@ impl ProjectPanel {
                 filename_editor,
                 clipboard: None,
                 _dragged_entry_destination: None,
+                tool_rail_layout: workspace.tool_rail_layout.clone(),
                 workspace: workspace.weak_handle(),
                 diagnostics: Default::default(),
                 diagnostic_counts: Default::default(),
@@ -6172,7 +6176,14 @@ impl ProjectPanel {
             }
         }
 
-        let filename_text_color = details.filename_text_color;
+        let layout = self.tool_rail_layout.read(cx).as_ref();
+        let studio_layout = layout.is_some();
+        let filename_text_color = if layout.is_some() && details.filename_text_color == Color::Muted
+        {
+            Color::Default
+        } else {
+            details.filename_text_color
+        };
         let diagnostic_severity = details.diagnostic_severity;
         let diagnostic_mark = details.diagnostic_mark;
         let reserves_chevron_slot = details.reserves_chevron_slot;
@@ -6188,6 +6199,8 @@ impl ProjectPanel {
 
         let bg_color = if is_marked {
             item_colors.marked
+        } else if layout.is_some() && details.is_ignored {
+            cx.theme().status().ignored_background
         } else {
             item_colors.default
         };
@@ -6271,25 +6284,66 @@ impl ProjectPanel {
             (entry_id.to_proto() as usize).into()
         };
 
-        let tooltip_path = self
-            .project
-            .read(cx)
-            .worktree_for_id(worktree_id, cx)
-            .map(|worktree| {
-                worktree
-                    .read(cx)
-                    .absolutize(&path)
-                    .compact()
-                    .to_string_lossy()
-                    .into_owned()
-            });
+        let worktree = self.project.read(cx).worktree_for_id(worktree_id, cx);
+        let absolute_path = worktree
+            .as_ref()
+            .map(|tree| tree.read(cx).absolutize(&path));
+        let is_module = kind.is_dir()
+            && layout
+                .zip(absolute_path.as_ref())
+                .is_some_and(|(layout, path)| layout.module_directories.contains(path));
+        let studio_icons = file_icons::studio::active(cx);
+        if studio_icons
+            && kind.is_dir()
+            && icon.is_some()
+            && let Some(tree) = &worktree
+        {
+            let tree = tree.read(cx);
+            // The worktree already indexes manifests and build files, even before an IDE sync.
+            let contains = |dir: &RelPath, child: &str| {
+                RelPath::from_unix_str(child).is_ok_and(|child| {
+                    tree.entry_for_path(&dir.join(child))
+                        .is_some_and(|entry| entry.is_file())
+                })
+            };
+            let asset = if path.is_empty() && studio_layout {
+                Some("platform/nodes/module")
+            } else if details.is_ignored && matches!(path.file_name(), Some(".gradle" | "build")) {
+                Some("platform/nodes/excludeRoot")
+            } else if contains(&path, "src/main/AndroidManifest.xml")
+                && (is_module
+                    || contains(&path, "build.gradle")
+                    || contains(&path, "build.gradle.kts"))
+            {
+                Some("android/shell/filetree/android-module")
+            } else if is_module {
+                Some("platform/nodes/module")
+            } else if matches!(path.file_name(), Some("main" | "test" | "androidTest"))
+                && let Some(src) = path.parent()
+                && src.file_name() == Some("src")
+                && let Some(module) = src.parent()
+                && contains(module, "src/main/AndroidManifest.xml")
+            {
+                Some("android/shell/filetree/android-module")
+            } else {
+                None
+            };
+            if let Some(asset) = asset {
+                icon = Some(file_icons::studio::asset_path(asset, cx));
+            }
+        }
+        let root_title = layout
+            .and_then(|layout| layout.project_title.as_ref())
+            .filter(|(root, _)| Some(root) == absolute_path.as_ref())
+            .map(|(_, name)| format!("[{name}]"));
+        let tooltip_path = absolute_path.map(|path| path.compact().to_string_lossy().into_owned());
 
         div()
             .id(id.clone())
             .relative()
             .group(GROUP_NAME)
             .when_some(
-                tooltip_path.and_then(|path| {
+                tooltip_path.clone().and_then(|path| {
                     let delay = match settings.title_tooltip_delay {
                         settings::ProjectPanelTitleTooltipDelay::Default => 1500,
                         settings::ProjectPanelTitleTooltipDelay::Custom(delay_ms) => delay_ms.0,
@@ -6662,6 +6716,14 @@ impl ProjectPanel {
             )
             .child(
                 ListItem::new(id)
+                    .when(studio_layout, |row| {
+                        // The entry's two one-pixel borders are already included in the Islands row height.
+                        let height = match settings.entry_spacing {
+                            ProjectPanelEntrySpacing::Comfortable => 24.0,
+                            ProjectPanelEntrySpacing::Standard => 22.0,
+                        };
+                        row.height(gpui::rems(height / 14.0).to_pixels(window.rem_size()) - px(2.0))
+                    })
                     .indent_level(depth)
                     .indent_step_size(px(settings.indent_size))
                     .spacing(match settings.entry_spacing {
@@ -6763,7 +6825,21 @@ impl ProjectPanel {
                                     div().child(decorated(icon.clone(), decoration_kind, color))
                                 }
                                 _ => h_flex()
-                                    .child(Icon::from_path(icon.to_string()).color(Color::Muted)),
+                                    .relative()
+                                    .child(Icon::from_path(icon.clone()).color(Color::Muted))
+                                    .when(is_module && !studio_icons, |slot| {
+                                        slot.child(
+                                            div()
+                                                .absolute()
+                                                .right_0()
+                                                .bottom_0()
+                                                .size(px(6.))
+                                                .rounded(px(1.5))
+                                                .bg(cx.theme().colors().panel_background)
+                                                .border_1()
+                                                .border_color(cx.theme().colors().icon_accent),
+                                        )
+                                    }),
                             })
                         } else if let Some(DiagnosticMark::Standalone(icon_name)) = diagnostic_mark
                         {
@@ -6846,11 +6922,21 @@ impl ProjectPanel {
                                         .single_line()
                                         .color(filename_text_color)
                                         .when(
-                                            settings.bold_folder_labels && kind.is_dir(),
+                                            (settings.bold_folder_labels && kind.is_dir())
+                                                || is_module,
                                             |this| this.weight(FontWeight::SEMIBOLD),
                                         )
                                         .into_any_element(),
                                 ),
+                            })
+                            .when_some(root_title, |row, title| {
+                                row.gap_1()
+                                    .child(Label::new(title).weight(FontWeight::SEMIBOLD))
+                            })
+                            .when(studio_layout && path.is_empty(), |row| {
+                                row.when_some(tooltip_path.clone(), |row, path| {
+                                    row.gap_1().child(Label::new(path).color(Color::Muted))
+                                })
                             })
                     })
                     .on_secondary_mouse_down(cx.listener(
@@ -7780,6 +7866,15 @@ impl Render for ProjectPanel {
                 .track_focus(&self.focus_handle(cx))
                 .child(
                     v_flex()
+                        .when(self.tool_rail_layout.read(cx).is_some(), |tree| {
+                            tree.child(
+                                h_flex()
+                                    .h(px(32.))
+                                    .flex_none()
+                                    .px_3()
+                                    .child(Label::new("Project").weight(FontWeight::SEMIBOLD)),
+                            )
+                        })
                         .child(
                             uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {
@@ -8303,10 +8398,14 @@ impl EventEmitter<PanelEvent> for ProjectPanel {}
 
 impl Panel for ProjectPanel {
     fn position(&self, _: &Window, cx: &App) -> DockPosition {
-        match ProjectPanelSettings::get_global(cx).dock {
-            DockSide::Left => DockPosition::Left,
-            DockSide::Right => DockPosition::Right,
-        }
+        self.tool_rail_layout
+            .read(cx)
+            .as_ref()
+            .and_then(|layout| layout.panel_position(Self::persistent_name()))
+            .unwrap_or_else(|| match ProjectPanelSettings::get_global(cx).dock {
+                DockSide::Left => DockPosition::Left,
+                DockSide::Right => DockPosition::Right,
+            })
     }
 
     fn position_is_valid(&self, position: DockPosition) -> bool {
@@ -8324,6 +8423,9 @@ impl Panel for ProjectPanel {
     }
 
     fn default_size(&self, _: &Window, cx: &App) -> Pixels {
+        if let Some(layout) = self.tool_rail_layout.read(cx) {
+            return layout.initial_left_width;
+        }
         ProjectPanelSettings::get_global(cx).default_width
     }
 

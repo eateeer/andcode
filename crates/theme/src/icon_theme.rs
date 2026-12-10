@@ -442,3 +442,107 @@ static DEFAULT_ICON_THEME: LazyLock<Arc<IconTheme>> = LazyLock::new(|| {
 pub fn default_icon_theme() -> Arc<IconTheme> {
     DEFAULT_ICON_THEME.clone()
 }
+
+/// The Studio palette follows the window so a single selection works in both appearances.
+pub const STUDIO_ICON_THEME_NAME: &str = "Android Studio";
+
+/// Studio distributes separate colored SVGs for light and dark backgrounds.
+pub fn studio_icon_path(asset: &str, appearance: Appearance) -> SharedString {
+    let suffix = if appearance.is_light() { "" } else { "_dark" };
+    format!("icons/studio/{asset}{suffix}.svg").into()
+}
+
+/// Keep resolved paths in each palette so painting a tree does not rebuild file associations.
+pub(crate) fn studio_icon_theme(appearance: Appearance) -> &'static Arc<IconTheme> {
+    static LIGHT: LazyLock<Arc<IconTheme>> =
+        LazyLock::new(|| build_studio_icon_theme(Appearance::Light));
+    static DARK: LazyLock<Arc<IconTheme>> =
+        LazyLock::new(|| build_studio_icon_theme(Appearance::Dark));
+    if appearance.is_light() { &LIGHT } else { &DARK }
+}
+
+/// Use the standard icon-theme lookup, including compound suffixes such as gradle.kts.
+fn build_studio_icon_theme(appearance: Appearance) -> Arc<IconTheme> {
+    let associations: &[(&str, &[&str])] = &[
+        ("kotlin/kotlin", &["kt"]),
+        ("kotlin/kotlinScript", &["kts"]),
+        ("kotlin/kotlinGradleScript", &["gradle.kts"]),
+        (
+            "android/shell/filetree/manifest-file",
+            &["AndroidManifest.xml"],
+        ),
+        ("platform/fileTypes/java", &["java"]),
+        ("platform/fileTypes/javaClass", &["class"]),
+        ("platform/fileTypes/xml", &["xml"]),
+        (
+            "platform/fileTypes/gradle",
+            &["gradle", "gradlew", "gradlew.bat"],
+        ),
+        ("platform/fileTypes/editorConfig", &[".editorconfig"]),
+        ("platform/fileTypes/groovy", &["groovy"]),
+        ("platform/fileTypes/toml", &["toml"]),
+        ("platform/fileTypes/properties", &["properties"]),
+        ("platform/fileTypes/json", &["json"]),
+        ("platform/fileTypes/yaml", &["yaml", "yml"]),
+        ("platform/fileTypes/markdown", &["md", "markdown"]),
+        ("platform/fileTypes/idl", &["aidl"]),
+        (
+            "platform/fileTypes/archive",
+            &["apk", "aab", "aar", "jar", "zip"],
+        ),
+        (
+            "platform/fileTypes/image",
+            &["png", "jpg", "jpeg", "webp", "gif", "svg"],
+        ),
+        ("platform/fileTypes/font", &["ttf", "otf"]),
+        ("platform/fileTypes/c", &["c"]),
+        ("platform/fileTypes/h", &["h", "hpp"]),
+        ("platform/fileTypes/cpp", &["cpp", "cc", "cxx"]),
+        ("platform/fileTypes/shell", &["sh", "bash", "zsh"]),
+        ("platform/fileTypes/sql", &["sql"]),
+        ("platform/fileTypes/text", &["txt", "pro"]),
+        ("platform/fileTypes/ignored", &[".gitignore"]),
+        ("platform/fileTypes/html", &["html", "htm"]),
+        ("platform/fileTypes/css", &["css"]),
+        ("platform/fileTypes/javaScript", &["js", "mjs", "jsx"]),
+        ("platform/fileTypes/typeScript", &["ts", "tsx"]),
+        ("platform/fileTypes/csv", &["csv"]),
+    ];
+    let mut file_suffixes = DEFAULT_ICON_THEME.file_suffixes.clone();
+    file_suffixes.extend(icon_keys_by_association(associations));
+    let mut file_icons: HashMap<_, _> = associations
+        .iter()
+        .map(|(key, _)| {
+            (
+                key.to_string(),
+                IconDefinition {
+                    path: studio_icon_path(key, appearance),
+                },
+            )
+        })
+        .collect();
+    file_icons.insert(
+        "default".into(),
+        IconDefinition {
+            path: studio_icon_path("platform/fileTypes/unknown", appearance),
+        },
+    );
+    let folder = studio_icon_path("platform/nodes/folder", appearance);
+    Arc::new(IconTheme {
+        id: "android-studio".into(),
+        name: STUDIO_ICON_THEME_NAME.into(),
+        appearance,
+        directory_icons: DirectoryIcons {
+            collapsed: Some(folder.clone()),
+            expanded: Some(folder),
+        },
+        named_directory_icons: HashMap::default(),
+        chevron_icons: ChevronIcons {
+            collapsed: DEFAULT_ICON_THEME.chevron_icons.collapsed.clone(),
+            expanded: DEFAULT_ICON_THEME.chevron_icons.expanded.clone(),
+        },
+        file_stems: DEFAULT_ICON_THEME.file_stems.clone(),
+        file_suffixes,
+        file_icons,
+    })
+}

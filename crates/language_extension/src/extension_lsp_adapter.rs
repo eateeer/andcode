@@ -1,3 +1,4 @@
+use std::hash::BuildHasher;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -164,6 +165,32 @@ impl ExtensionLspAdapter {
     }
 }
 
+/// Gradle loads init.d on every sync. Kotlin LSP deletes scripts supplied through its own init-script option.
+fn install_kotlin_import_script(gradle_home: &Path) -> Result<()> {
+    use std::io::{ErrorKind, Write as _};
+
+    const SCRIPT: &[u8] = include_bytes!("kotlin_android_import.gradle");
+    let directory = gradle_home.join("init.d");
+    let path = directory.join("zedroid-kotlin-import-v1.gradle");
+    if !path.try_exists()? {
+        std::fs::create_dir_all(&directory)?;
+        // The temporary file has no .gradle suffix. Concurrent Gradle builds only see the complete script.
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        temporary.write_all(SCRIPT)?;
+        match temporary.persist_noclobber(&path) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::ensure!(
+        std::fs::read(&path)? == SCRIPT,
+        "Existing Gradle init script differs from the bundled version: {}",
+        path.display()
+    );
+    Ok(())
+}
+
 #[async_trait(?Send)]
 impl DynLspInstaller for ExtensionLspAdapter {
     fn get_language_server_command(
@@ -172,10 +199,76 @@ impl DynLspInstaller for ExtensionLspAdapter {
         _: Option<Toolchain>,
         _: LanguageServerBinaryOptions,
         _: OwnedMutexGuard<Option<(bool, LanguageServerBinary)>>,
-        _: AsyncApp,
+        cx: AsyncApp,
     ) -> LanguageServerBinaryLocations {
         async move {
             let ret = maybe!(async move {
+                let manifest = self.extension.manifest();
+                if let Some(bundle) = paths::bundled_android_languages_dir() {
+                    let command = match (manifest.id.as_ref(), self.language_server_id.0.as_ref()) {
+                        ("kotlin", "kotlin-lsp") => Some((
+                            bundle.join("kotlin/bin/intellij-server"),
+                            vec!["--stdio".into()],
+                        )),
+                        ("java", "jdtls") => {
+                            // The upstream launcher keys its index by basename, which collides for
+                            // two checkouts of the same Android project.
+                            let project_hash =
+                                collections::FxBuildHasher.hash_one(delegate.worktree_root_path());
+                            let data = paths::languages_dir()
+                                .join("jdtls-workspaces")
+                                .join(format!("{project_hash:x}"));
+                            Some((
+                                bundle.join("jdtls/bin/jdtls"),
+                                vec![
+                                    "--java-executable".into(),
+                                    bundle
+                                        .join("kotlin/jbr/Contents/Home/bin/java")
+                                        .into_os_string(),
+                                    // Equinox otherwise writes its runtime state into the signed application.
+                                    "-configuration".into(),
+                                    data.join(".equinox").into_os_string(),
+                                    "-data".into(),
+                                    data.into_os_string(),
+                                ],
+                            ))
+                        }
+                        _ => None,
+                    };
+                    if let Some((path, arguments)) = command {
+                        let mut env = delegate.shell_env().await;
+                        if self.language_server_id.0.as_ref() == "jdtls" {
+                            // Its Python launcher imports a module from the read-only bundle.
+                            env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
+                        }
+                        if self.language_server_id.0.as_ref() == "kotlin-lsp"
+                            && ["settings.gradle", "settings.gradle.kts"]
+                                .iter()
+                                .any(|file| delegate.worktree_root_path().join(file).is_file())
+                        {
+                            let home = env
+                                .get("GRADLE_USER_HOME")
+                                .filter(|home| !home.is_empty())
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| paths::home_dir().join(".gradle"));
+                            cx.background_spawn(async move {
+                                install_kotlin_import_script(&home).with_context(|| {
+                                    format!(
+                                        "install Kotlin Gradle import support in {}",
+                                        home.display()
+                                    )
+                                })
+                            })
+                            .await?;
+                            env.insert("ZEDROID_KOTLIN_IMPORT".into(), "1".into());
+                        }
+                        return Ok(LanguageServerBinary {
+                            path,
+                            arguments,
+                            env: Some(env),
+                        });
+                    }
+                }
                 let language_server_status_source = delegate.status_source_id();
                 let delegate = Arc::new(WorktreeDelegateAdapter(delegate.clone())) as _;
                 let command = self
@@ -308,6 +401,23 @@ impl LspAdapter for ExtensionLspAdapter {
         delegate: &Arc<dyn LspAdapterDelegate>,
         _: &mut AsyncApp,
     ) -> Result<Option<serde_json::Value>> {
+        let root = delegate.worktree_root_path();
+        if self.language_server_id.0.as_ref() == "kotlin-lsp"
+            && self.extension.manifest().id.as_ref() == "kotlin"
+            && paths::bundled_android_languages_dir().is_some()
+            && ["settings.gradle", "settings.gradle.kts"]
+                .iter()
+                .any(|name| root.join(name).is_file())
+        {
+            return Ok(Some(serde_json::json!({
+                "projects": [{
+                    "type": "gradle",
+                    "path": project::lsp_command::file_path_to_lsp_url(root)?.as_str(),
+                    "offline": false,
+                    "downloadAdditionalArtifacts": false,
+                }]
+            })));
+        }
         let language_server_status_source = delegate.status_source_id();
         let delegate = Arc::new(WorktreeDelegateAdapter(delegate.clone())) as _;
         let json_options = self
@@ -771,4 +881,22 @@ fn test_build_code_label_with_invalid_ranges() {
         &language::PLAIN_TEXT,
     );
     assert!(label.is_none());
+}
+
+#[cfg(test)]
+mod kotlin_import_tests {
+    use super::*;
+
+    /// Multiple worktrees share Gradle's init directory, which can also contain user-maintained scripts.
+    #[test]
+    fn installs_once_and_preserves_existing_script() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        install_kotlin_import_script(home.path())?;
+        install_kotlin_import_script(home.path())?;
+        let script = home.path().join("init.d/zedroid-kotlin-import-v1.gradle");
+        std::fs::write(&script, "custom")?;
+        assert!(install_kotlin_import_script(home.path()).is_err());
+        assert_eq!(std::fs::read_to_string(script)?, "custom");
+        Ok(())
+    }
 }

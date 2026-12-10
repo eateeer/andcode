@@ -1,3 +1,4 @@
+mod android_workspace;
 mod app_menus;
 pub mod edit_prediction_registry;
 #[cfg(target_os = "macos")]
@@ -41,10 +42,10 @@ use git_ui::unstaged_diff::UnstagedDiffToolbar;
 use git_ui_core::file_diff_view::FileDiffStyleToolbar;
 use gpui::{
     Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, DismissEvent,
-    Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement,
-    PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions,
-    UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    actions, image_cache, img, point, px, retain_all,
+    Element, Entity, FocusHandle, Focusable, KeyBinding, ParentElement, PathPromptOptions,
+    PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions, UpdateGlobal,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, actions,
+    image_cache, img, point, px, retain_all,
 };
 use image_viewer::ImageInfo;
 use language::Capability;
@@ -648,7 +649,8 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             status_bar.add_right_item(pending_keystrokes_indicator, window, cx);
         });
 
-        let panels_task = initialize_panels(window, cx);
+        let layout_ready = android_workspace::init(workspace, window, cx);
+        let panels_task = initialize_panels(layout_ready, window, cx);
         workspace.set_panels_task(panels_task);
         register_actions(app_state.clone(), workspace, window, cx);
 
@@ -771,8 +773,13 @@ fn show_software_emulation_warning_if_needed(
     }
 }
 
-fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<anyhow::Result<()>> {
+fn initialize_panels(
+    layout_ready: Task<()>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<anyhow::Result<()>> {
     cx.spawn_in(window, async move |workspace_handle, cx| {
+        layout_ready.await;
         let project_panel = ProjectPanel::load(workspace_handle.clone(), cx.clone());
         let outline_panel = OutlinePanel::load(workspace_handle.clone(), cx.clone());
         let terminal_panel = TerminalPanel::load(workspace_handle.clone(), cx.clone());
@@ -1540,26 +1547,10 @@ struct PendingAboutWindow;
 impl gpui::Global for PendingAboutWindow {}
 
 fn open_about_window(cx: &mut App) {
-    fn about_window_icon(release_channel: ReleaseChannel) -> Arc<Image> {
-        let bytes = match release_channel {
-            ReleaseChannel::Dev => include_bytes!("../resources/app-icon-dev.png").as_slice(),
-            ReleaseChannel::Nightly => {
-                include_bytes!("../resources/app-icon-nightly.png").as_slice()
-            }
-            ReleaseChannel::Preview => {
-                include_bytes!("../resources/app-icon-preview.png").as_slice()
-            }
-            ReleaseChannel::Stable => include_bytes!("../resources/app-icon.png").as_slice(),
-        };
-
-        Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
-    }
-
     struct AboutWindow {
         focus_handle: FocusHandle,
         ok_entry: NavigableEntry,
         copy_entry: NavigableEntry,
-        app_icon: Arc<Image>,
         message: SharedString,
         commit: Option<SharedString>,
         full_version: SharedString,
@@ -1587,7 +1578,6 @@ fn open_about_window(cx: &mut App) {
                 focus_handle: cx.focus_handle(),
                 ok_entry: NavigableEntry::focusable(cx),
                 copy_entry: NavigableEntry::focusable(cx),
-                app_icon: about_window_icon(release_channel),
                 message,
                 commit,
                 full_version,
@@ -1635,7 +1625,7 @@ fn open_about_window(cx: &mut App) {
                             .w_full()
                             .gap_2()
                             .items_center()
-                            .child(img(self.app_icon.clone()).size_16().flex_none())
+                            .child(img("images/andcode.png").size_16().flex_none())
                             .child(Headline::new(self.message.clone()))
                             .when_some(self.commit.clone(), |this, commit| {
                                 this.child(
@@ -1736,7 +1726,7 @@ fn open_about_window(cx: &mut App) {
     let open_window = cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("About Zed".into()),
+                title: Some("About Andcode".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(12.), px(12.))),
             }),
@@ -5936,6 +5926,115 @@ mod tests {
                 .map(|binding| binding.action().name().to_string())
                 .collect()
         })
+    }
+
+    #[gpui::test]
+    fn test_studio_run_shortcut_is_scoped_to_android(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+        for (platform, shortcut) in [("macos", "ctrl-r"), ("linux", "shift-f10")] {
+            let default = format!("keymaps/default-{platform}.json");
+            let base = format!("keymaps/{platform}/jetbrains.json");
+            let android = base_keymap_bindings_for(
+                &default,
+                &base,
+                shortcut,
+                "Workspace android_workspace > Pane > Editor",
+                cx,
+            );
+            assert_eq!(android.first().map(String::as_str), Some("android::Run"));
+            let other = base_keymap_bindings_for(
+                &default,
+                &base,
+                shortcut,
+                "Workspace > Pane > Editor",
+                cx,
+            );
+            assert!(!other.iter().any(|action| action == "android::Run"));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_studio_search_files_symbols_and_commands(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/root"),
+                json!({"Example.kt": "", "other.rs": "\nstruct SearchTarget;"}),
+            )
+            .await;
+        let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+        let registry = project.read_with(cx, |project, _| project.languages().clone());
+        registry.add(rust_lang());
+        let mut servers = registry.register_fake_lsp(
+            "Rust",
+            language::FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let _buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/root/other.rs"), cx)
+            })
+            .await
+            .unwrap();
+        let server = servers.next().await.unwrap();
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+            Ok(Some(serde_json::from_value(json!([{
+                "name": "SearchTarget", "kind": 5,
+                "location": {
+                    "uri": lsp::Uri::from_file_path(path!("/root/other.rs")).unwrap(),
+                    "range": { "start": {"line": 1, "character": 7}, "end": {"line": 1, "character": 19} }
+                }
+            }]))?))
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.update(|_, cx| {
+            assert_eq!(*BaseKeymap::get_global(cx), BaseKeymap::JetBrains);
+            load_default_keymap(cx);
+        });
+        let invoked = Rc::new(std::cell::Cell::new(false));
+        workspace.update(cx, {
+            let invoked = invoked.clone();
+            move |workspace, cx| {
+                workspace.register_action(move |_, _: &ActionA, _, _| invoked.set(true));
+                cx.notify();
+            }
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift shift");
+        cx.simulate_keystrokes("e x a m p l e");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .map(|path| path.path)),
+            Some(Arc::from(rel_path("Example.kt")))
+        );
+        cx.simulate_keystrokes("shift shift");
+        cx.simulate_keystrokes("t e s t o n l y a c t i o n a");
+        cx.simulate_keystrokes("enter");
+        assert!(invoked.get());
+        cx.simulate_keystrokes("shift shift");
+        cx.simulate_keystrokes("s e a r c h t a r g e t");
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .map(|path| path.path)),
+            Some(Arc::from(rel_path("other.rs")))
+        );
     }
 
     /// `editor::MoveDown` and `editor::MoveUp` propagate when the cursor doesn't move, which at the

@@ -1338,6 +1338,25 @@ impl Editor {
         }))
     }
 
+    /// Identifies the declaration name under a click even before the JVM project is indexed.
+    pub fn android_declaration_at(&self, position: Anchor, cx: &App) -> Option<Location> {
+        let (buffer, anchor) = self
+            .buffer
+            .read(cx)
+            .text_anchor_for_position(position, cx)?;
+        let snapshot = buffer.read(cx).snapshot();
+        if !matches!(snapshot.language()?.name().as_ref(), "Kotlin" | "Java") {
+            return None;
+        }
+        let offset = anchor.to_offset(&snapshot);
+        let range = snapshot
+            .symbols_containing(offset, None)
+            .into_iter()
+            .map(|symbol| symbol.selection_range)
+            .find(|range| range.to_offset(&snapshot).contains(&offset))?;
+        Some(Location { buffer, range })
+    }
+
     /// Runs an LSP "find all references" query for the symbol under the cursor
     /// and returns the raw [`Location`]s. Unlike [`Self::find_all_references`],
     /// this does not group the results or open any UI
@@ -1346,18 +1365,25 @@ impl Editor {
         project: &Entity<Project>,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Vec<Location>>>> {
-        let selection = self.selections.newest_anchor();
-        let multi_buffer = self.buffer.read(cx);
-        let multi_buffer_snapshot = multi_buffer.snapshot(cx);
-        let head = selection
-            .map(|anchor| anchor.to_offset(&multi_buffer_snapshot))
-            .head();
-
-        let (buffer, head) = multi_buffer.text_anchor_for_position(head, cx)?;
+        let position = self.selections.newest_anchor().head();
+        let (buffer, head) = self
+            .buffer
+            .read(cx)
+            .text_anchor_for_position(position, cx)?;
+        let declaration = self.android_declaration_at(position, cx).is_some();
         let references = project.update(cx, |project, cx| project.references(&buffer, head, cx));
-        // Keep every reference, including the one under the cursor, to match the
-        // default `find_all_references` multibuffer (`always_open_multibuffer`).
-        Some(cx.spawn(async move |_, _| Ok(references.await?.unwrap_or_default())))
+        Some(cx.spawn(async move |_, cx| {
+            let mut locations = references.await?.unwrap_or_default();
+            if declaration {
+                let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+                let offset = head.to_offset(&snapshot);
+                locations.retain(|location| {
+                    location.buffer != buffer
+                        || !location.range.to_offset(&snapshot).contains(&offset)
+                });
+            }
+            Ok(locations)
+        }))
     }
 
     pub fn find_all_references(

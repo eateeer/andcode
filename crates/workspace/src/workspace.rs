@@ -1691,6 +1691,25 @@ struct DispatchingKeystrokes {
     task: Option<Shared<Task<()>>>,
 }
 
+pub struct ToolRailLayout {
+    pub left: AnyView,
+    pub right: AnyView,
+    pub title_bar: AnyView,
+    pub initial_left_width: Pixels,
+    pub module_directories: HashSet<PathBuf>,
+    pub project_title: Option<(PathBuf, SharedString)>,
+    pub panels: Vec<(&'static str, DockPosition)>,
+}
+
+impl ToolRailLayout {
+    pub fn panel_position(&self, name: &str) -> Option<DockPosition> {
+        self.panels
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, position)| *position)
+    }
+}
+
 /// Collects everything project-related for a certain window opened.
 /// In some way, is a counterpart of a window, as the [`WindowHandle`] could be downcast into `Workspace`.
 ///
@@ -1698,6 +1717,7 @@ struct DispatchingKeystrokes {
 /// The `Workspace` owns everybody's state and serves as a default, "global context",
 /// that can be used to register a global action to be triggered from any place in the window.
 pub struct Workspace {
+    pub tool_rail_layout: Entity<Option<ToolRailLayout>>,
     weak_self: WeakEntity<Self>,
     workspace_actions: Vec<Box<dyn Fn(Div, &Workspace, &mut Window, &mut Context<Self>) -> Div>>,
     zoomed: Option<AnyWeakView>,
@@ -2220,6 +2240,7 @@ impl Workspace {
         let center = PaneGroup::new(center_pane.clone());
 
         Workspace {
+            tool_rail_layout: cx.new(|_| None),
             weak_self: weak_handle.clone(),
             zoomed: None,
             zoomed_position: None,
@@ -2979,7 +3000,13 @@ impl Workspace {
                 });
 
         dock.update(cx, |dock, cx| {
-            let index = dock.add_panel(panel.clone(), self.weak_self.clone(), window, cx);
+            let index = dock.add_panel(
+                panel.clone(),
+                self.weak_self.clone(),
+                &self.tool_rail_layout,
+                window,
+                cx,
+            );
             if let Some(size_state) = persisted_size_state {
                 dock.set_panel_size_state(&panel, size_state, cx);
             }
@@ -8473,6 +8500,9 @@ impl Workspace {
     pub fn key_context(&self, cx: &App) -> KeyContext {
         let mut context = KeyContext::new_with_defaults(cx.platform_info().os);
         context.add("Workspace");
+        if self.tool_rail_layout.read(cx).is_some() {
+            context.add("android_workspace");
+        }
         context.set("keyboard_layout", cx.keyboard_layout().name().to_string());
         if let Some(status) = self
             .debugger_provider
@@ -9138,6 +9168,10 @@ impl Workspace {
 
         let mut container = div()
             .id(dock_element_id)
+            .when(
+                dock_is_open && self.tool_rail_layout.read(cx).is_some(),
+                |dock| dock.rounded_md(),
+            )
             .when(dock_is_open, |this| {
                 this.role(gpui::Role::Complementary)
                     .aria_label(dock_label)
@@ -10294,7 +10328,16 @@ impl Render for Workspace {
             .iter()
             .map(|(_, notification)| notification.entity_id())
             .collect::<Vec<_>>();
-        let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
+        let tool_rails = self
+            .tool_rail_layout
+            .read(cx)
+            .as_ref()
+            .map(|layout| (layout.left.clone(), layout.right.clone()));
+        let bottom_dock_layout = if tool_rails.is_some() {
+            BottomDockLayout::Full
+        } else {
+            WorkspaceSettings::get_global(cx).bottom_dock_layout
+        };
 
         let pane_render_context = PaneRenderContext {
             follower_states: &self.follower_states,
@@ -10461,6 +10504,12 @@ impl Render for Workspace {
                             .child({
                                 match bottom_dock_layout {
                                     BottomDockLayout::Full => div()
+                                        .when(tool_rails.is_some(), |content| {
+                                            content
+                                                .py(px(2.))
+                                                .gap(px(3.))
+                                                .bg(colors.title_bar_background)
+                                        })
                                         .flex()
                                         .flex_col()
                                         .h_full()
@@ -10470,6 +10519,7 @@ impl Render for Workspace {
                                                 .flex_row()
                                                 .flex_1()
                                                 .overflow_hidden()
+                                                .when(tool_rails.is_some(), |row| row.gap(px(3.)))
                                                 .children(self.render_dock(
                                                     DockPosition::Left,
                                                     &self.left_dock,
@@ -10482,6 +10532,9 @@ impl Render for Workspace {
                                                         .flex_col()
                                                         .flex_1()
                                                         .overflow_hidden()
+                                                        .when(tool_rails.is_some(), |pane| {
+                                                            pane.rounded_md()
+                                                        })
                                                         .child(
                                                             h_flex()
                                                                 .flex_1()
@@ -10749,7 +10802,18 @@ impl Render for Workspace {
                                     }
                                 })
                             }))
-                            .children(self.render_notifications(window, cx)),
+                            .children(self.render_notifications(window, cx))
+                            .map(|content| match tool_rails {
+                                Some((left, right)) => h_flex()
+                                    .w_full()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(left)
+                                    .child(content.h_full().min_w_0())
+                                    .child(right)
+                                    .into_any_element(),
+                                None => content.into_any_element(),
+                            }),
                     )
                     .when(self.status_bar_visible(cx), |parent| {
                         parent.child(self.status_bar.clone())
@@ -14461,7 +14525,7 @@ mod tests {
             });
         });
         cx.executor().run_until_parked();
-        assert_eq!(cx.window_title().as_deref(), Some("Zed — root1, root2"));
+        assert_eq!(cx.window_title().as_deref(), Some("Andcode — root1, root2"));
 
         let item = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new_in_worktree(
@@ -14478,7 +14542,7 @@ mod tests {
         let expected_file_path = path!("/root1/src/one.txt");
         assert_eq!(
             cx.window_title().as_deref(),
-            Some(format!("Zed — root1, root2 — one — {expected_file_path}").as_str())
+            Some(format!("Andcode — root1, root2 — one — {expected_file_path}").as_str())
         );
     }
 

@@ -13,6 +13,7 @@ path = "src/file_icons.rs"
 doctest = false
 
 [dependencies]
+language_core.workspace = true
 gpui.workspace = true
 settings_content.workspace = true
 theme.workspace = true

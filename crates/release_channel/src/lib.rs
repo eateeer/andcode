@@ -205,10 +205,10 @@ impl ReleaseChannel {
     /// Returns the display name for this [`ReleaseChannel`].
     pub fn display_name(&self) -> &'static str {
         match self {
-            ReleaseChannel::Dev => "Zed Dev",
-            ReleaseChannel::Nightly => "Zed Nightly",
-            ReleaseChannel::Preview => "Zed Preview",
-            ReleaseChannel::Stable => "Zed",
+            ReleaseChannel::Dev => "Andcode Dev",
+            ReleaseChannel::Nightly => "Andcode Nightly",
+            ReleaseChannel::Preview => "Andcode Preview",
+            ReleaseChannel::Stable => "Andcode",
         }
     }
 
@@ -232,9 +232,16 @@ impl ReleaseChannel {
                 ReleaseChannel::Preview => "ZedIndustries.Zed.Preview",
                 ReleaseChannel::Stable => "ZedIndustries.Zed",
             }
+        } else if cfg!(target_os = "macos") {
+            // Launch Services requires the same identifier as the channel's application bundle.
+            match self {
+                ReleaseChannel::Dev => "io.github.eateeer.Andcode-Dev",
+                ReleaseChannel::Nightly => "io.github.eateeer.Andcode-Nightly",
+                ReleaseChannel::Preview => "io.github.eateeer.Andcode-Preview",
+                ReleaseChannel::Stable => "io.github.eateeer.Andcode",
+            }
         } else {
             // Used as the Wayland application ID and X11 WM_CLASS.
-            // Must also match the macOS bundle identifier.
             match self {
                 ReleaseChannel::Dev => "dev.zed.Zed-Dev",
                 ReleaseChannel::Nightly => "dev.zed.Zed-Nightly",

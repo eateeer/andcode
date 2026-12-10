@@ -132,16 +132,16 @@ pub enum TextSize {
 impl TextSize {
     /// Returns the text size in rems.
     pub fn rems(self, cx: &App) -> Rems {
-        let settings = theme::theme_settings(cx);
-
-        match self {
-            Self::Large => rems_from_px(16_f32),
-            Self::Default => rems_from_px(14_f32),
-            Self::Small => rems_from_px(12_f32),
-            Self::XSmall => rems_from_px(10_f32),
-            Self::Ui => rems_from_px(settings.ui_font_size(cx)),
-            Self::Editor => rems_from_px(settings.buffer_font_size(cx)),
+        // Studio's 14-point base needs one full rem for regular panel text.
+        if matches!(cx.theme().name.as_ref(), "Studio Light" | "Studio Dark")
+            && matches!(
+                self,
+                Self::Large | Self::Default | Self::Small | Self::XSmall
+            )
+        {
+            return rems(f32::from(self.pixels(cx)) / 14.0);
         }
+        rems_from_px(self.pixels(cx))
     }
 
     pub fn pixels(self, cx: &App) -> Pixels {

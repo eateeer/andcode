@@ -256,7 +256,14 @@ impl Editor {
                     || (self.lsp_data_enabled() && matches!(link, HoverLink::LspLocation(..)))
             });
         }
-        if refresh && point.as_valid().is_some() {
+        let show_usages = !split
+            && kind == GotoDefinitionKind::Symbol
+            && self.lsp_data_enabled()
+            && point.as_valid().is_some()
+            && EditorSettings::get_global(cx).go_to_definition_fallback
+                == GoToDefinitionFallback::FindAllReferences
+            && self.android_declaration_at(position, cx).is_some();
+        if (refresh || show_usages) && point.as_valid().is_some() {
             self.select(
                 SelectPhase::Begin {
                     position: point.next_valid,
@@ -268,6 +275,14 @@ impl Editor {
             );
         }
         self.select(SelectPhase::End, window, cx);
+        if show_usages {
+            // The references action reads the selection, including when hover targets were cached.
+            let focus = self.focus_handle(cx);
+            window.defer(cx, move |window, cx| {
+                focus.dispatch_action(&FindAllReferences::default(), window, cx);
+            });
+            return;
+        }
         let Some((buffer, anchor)) = self.buffer.read(cx).text_anchor_for_position(position, cx)
         else {
             return;

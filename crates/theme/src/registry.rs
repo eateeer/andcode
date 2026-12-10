@@ -130,6 +130,12 @@ impl ThemeRegistry {
             .icon_themes
             .insert(default_icon_theme.name.clone(), default_icon_theme);
 
+        let studio = crate::studio_icon_theme(Appearance::Light);
+        registry
+            .state
+            .write()
+            .icon_themes
+            .insert(studio.name.clone(), studio.clone());
         registry
     }
 

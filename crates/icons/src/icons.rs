@@ -9,6 +9,17 @@ use strum::{EnumIter, EnumString, IntoStaticStr};
 #[strum(serialize_all = "snake_case")]
 pub enum IconName {
     AcpRegistry,
+    StudioAndroid,
+    StudioBuildVariants,
+    StudioCommit,
+    StudioDeviceExplorer,
+    StudioGit,
+    StudioGradleSync,
+    StudioLogcat,
+    StudioPhone,
+    StudioProject,
+    StudioRunningDevices,
+    StudioTerminal,
     AiAnthropic,
     AiAnthropicCompat,
     AiBedrock,

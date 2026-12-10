@@ -19,12 +19,12 @@ use language::{Buffer, HighlightId, LanguageAwareStyling};
 use picker::{Picker, PickerDelegate};
 use project::{Location, LocationLink, Project, ProjectPath};
 use settings::{GoToDefinitionFallback, Settings as _};
-use text::{Anchor, Point};
+use text::{Anchor, OffsetRangeExt as _, Point};
 use theme_settings::ThemeSettings;
 use ui::{Divider, FluentBuilder};
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt as _;
-use workspace::item::ItemSettings;
+use workspace::item::{Item, ItemSettings};
 use workspace::notifications::NotificationId;
 use workspace::pane::NavigationEntry;
 use workspace::{ModalView, Toast, Workspace};
@@ -207,44 +207,101 @@ fn handle_definition_locations(
     });
 }
 
-/// Runs the LSP query for `kind` and returns the raw locations. Returns `None`
-/// (and reports any error) when there is nothing to query, so the caller stops
-/// without an empty-results toast. Deduplication and dropping fileless results
-/// happen later in [`build_location_matches`].
-async fn run_picker_query(
-    kind: LspPickerKind,
-    editor: &WeakEntity<Editor>,
-    workspace: &WeakEntity<Workspace>,
+/// Keeps source matches distinct from LSP references when Gradle import leaves a declaration unindexed.
+async fn android_source_matches(
+    declaration: Location,
     project: &Entity<Project>,
     cx: &mut AsyncWindowContext,
-) -> Option<Vec<Location>> {
-    let query = editor
-        .update(cx, |editor, cx| kind.run_query(editor, project, cx))
-        .ok()
-        .flatten()?;
-    match query.await {
-        Ok(locations) => Some(locations),
-        Err(error) => {
-            log::error!("LSP {kind:?} query failed: {error:#}");
-            workspace
-                .update(cx, |workspace, cx| workspace.show_error(error, cx))
-                .log_err();
-            None
+) -> anyhow::Result<Vec<Location>> {
+    use project::search::{SearchQuery, SearchResult};
+    use util::paths::PathMatcher;
+
+    let search = project.update(cx, |project, cx| {
+        let name: String = declaration
+            .buffer
+            .read(cx)
+            .snapshot()
+            .text_for_range(declaration.range.clone())
+            .collect();
+        let files = PathMatcher::new(["*.kt", "*.kts", "*.java"], project.path_style(cx))?;
+        let query = SearchQuery::text(
+            name,
+            true,
+            true,
+            false,
+            files,
+            Default::default(),
+            false,
+            None,
+        )?;
+        anyhow::Ok(project.search(query, cx))
+    })?;
+    let mut locations = Vec::new();
+    while let Ok(result) = search.rx.recv().await {
+        if let SearchResult::Buffer { buffer, mut ranges } = result {
+            if buffer == declaration.buffer {
+                buffer.read_with(cx, |buffer, _| {
+                    let name = declaration.range.to_offset(buffer);
+                    ranges.retain(|range| range.to_offset(buffer) != name);
+                });
+            }
+            locations.extend(ranges.into_iter().map(|range| Location {
+                buffer: buffer.clone(),
+                range,
+            }));
         }
     }
+    Ok(locations)
 }
 
-/// Runs the query for `kind` and builds the displayable, deduped matches.
+/// Returns the display kind with the matches so approximate results are always identified.
 async fn run_picker_matches(
     kind: LspPickerKind,
     editor: &WeakEntity<Editor>,
     workspace: &WeakEntity<Workspace>,
     project: &Entity<Project>,
     cx: &mut AsyncWindowContext,
-) -> Option<Vec<LocationMatch>> {
-    let locations = run_picker_query(kind, editor, workspace, project, cx).await?;
+) -> Option<(LspPickerKind, Vec<LocationMatch>)> {
+    let (query, declaration) = editor
+        .update(cx, |editor, cx| {
+            let declaration = (kind == LspPickerKind::References)
+                .then(|| {
+                    editor.android_declaration_at(editor.selections.newest_anchor().head(), cx)
+                })
+                .flatten();
+            (kind.run_query(editor, project, cx), declaration)
+        })
+        .ok()?;
+    let mut locations = match query?.await {
+        Ok(locations) => locations,
+        Err(error) => {
+            log::error!("LSP {kind:?} query failed: {error:#}");
+            workspace
+                .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                .log_err();
+            if declaration.is_none() {
+                return None;
+            }
+            Vec::new()
+        }
+    };
+    let mut kind = kind;
+    if locations.is_empty()
+        && let Some(declaration) = declaration
+    {
+        kind = LspPickerKind::TextMatches;
+        locations = match android_source_matches(declaration, project, cx).await {
+            Ok(locations) => locations,
+            Err(error) => {
+                workspace
+                    .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                    .log_err();
+                return None;
+            }
+        };
+    }
     editor
-        .update(cx, |_, cx| build_location_matches(&locations, cx))
+        .update(cx, |_, cx| (kind, build_location_matches(&locations, cx)))
         .ok()
 }
 
@@ -271,6 +328,8 @@ fn show_no_results_toast(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LspPickerKind {
     References,
+    /// Whole-word source matches shown after a declaration has no indexed references.
+    TextMatches,
     Definition,
     Declaration,
     Implementation,
@@ -278,8 +337,14 @@ pub enum LspPickerKind {
 }
 
 impl LspPickerKind {
+    /// Both kinds use the compact list anchored at the declaration.
+    fn uses_reference_layout(self) -> bool {
+        matches!(self, Self::References | Self::TextMatches)
+    }
+
     fn placeholder(self) -> &'static str {
         match self {
+            LspPickerKind::TextMatches => "Filter text matches…",
             LspPickerKind::References => "Filter references…",
             LspPickerKind::Definition => "Filter definitions…",
             LspPickerKind::Declaration => "Filter declarations…",
@@ -292,6 +357,7 @@ impl LspPickerKind {
     /// appear to silently do nothing.
     fn empty_message(self) -> &'static str {
         match self {
+            LspPickerKind::TextMatches => "No text matches found",
             LspPickerKind::References => "No references found",
             LspPickerKind::Definition => "No definitions found",
             LspPickerKind::Declaration => "No declarations found",
@@ -309,6 +375,7 @@ impl LspPickerKind {
         cx: &mut Context<Editor>,
     ) -> Option<Task<anyhow::Result<Vec<Location>>>> {
         match self {
+            LspPickerKind::TextMatches => None, // A result of the references query.
             LspPickerKind::References => editor.find_all_references_locations(project, cx),
             LspPickerKind::Definition => {
                 editor.definition_locations_of_kind(GotoDefinitionKind::Symbol, cx)
@@ -327,6 +394,7 @@ impl LspPickerKind {
 }
 
 pub struct LspLocationsPicker {
+    usage_anchor: Option<gpui::Point<gpui::Pixels>>,
     picker: Entity<Picker<LspLocationsDelegate>>,
     _subscription: Subscription,
 }
@@ -367,13 +435,12 @@ impl LspLocationsPicker {
             // The kind the user invoked, kept for user-facing messages even if
             // the query below falls back to references.
             let invoked_kind = kind;
-            let mut kind = kind;
 
             // Count on the built matches (not raw locations): they are deduped by
             // range and exclude fileless results, so a single distinct result
             // jumps directly and a fileless-only result reports "no results"
             // instead of opening a blank picker.
-            let Some(mut matches) =
+            let Some((mut kind, mut matches)) =
                 run_picker_matches(kind, &editor, &workspace, &project, cx).await
             else {
                 return;
@@ -389,7 +456,7 @@ impl LspLocationsPicker {
                 else {
                     return;
                 };
-                matches = references;
+                (kind, matches) = references;
             }
 
             if matches.is_empty() {
@@ -397,7 +464,7 @@ impl LspLocationsPicker {
                 return;
             }
 
-            if matches.len() == 1 {
+            if matches.len() == 1 && kind != LspPickerKind::TextMatches {
                 if let Some(location_match) = matches.into_iter().next() {
                     let location = Location {
                         buffer: location_match.buffer,
@@ -432,13 +499,27 @@ impl LspLocationsPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let preview = picker_preview::editor_preview(project.clone(), window, cx);
-        let delegate = LspLocationsDelegate::new(kind, matches, project, editor, origin);
-        let picker = cx.new(|cx| Picker::list_with_preview(delegate, preview, window, cx));
+        let usage_anchor = if kind.uses_reference_layout() {
+            editor
+                .upgrade()
+                .and_then(|editor| editor.read(cx).pixel_position_of_cursor(cx))
+        } else {
+            None
+        };
+        let delegate = LspLocationsDelegate::new(kind, matches, project.clone(), editor, origin);
+        let picker = cx.new(|cx| {
+            if kind.uses_reference_layout() {
+                Picker::list(delegate, window, cx).initial_width(rems(54.))
+            } else {
+                let preview = picker_preview::editor_preview(project, window, cx);
+                Picker::list_with_preview(delegate, preview, window, cx)
+            }
+        });
         let subscription = cx.subscribe(&picker, |_, _, _: &DismissEvent, cx| {
             cx.emit(DismissEvent);
         });
         Self {
+            usage_anchor,
             picker,
             _subscription: subscription,
         }
@@ -457,7 +538,19 @@ impl Focusable for LspLocationsPicker {
 
 impl Render for LspLocationsPicker {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().child(self.picker.clone())
+        let content = div()
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.picker.clone());
+        if let Some(position) = self.usage_anchor {
+            gpui::anchored()
+                .position(position + gpui::point(px(0.), px(12.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(content)
+                .into_any_element()
+        } else {
+            content.into_any_element()
+        }
     }
 }
 
@@ -543,7 +636,7 @@ impl LspLocationsDelegate {
         let mut max_line_number = 0;
         for &match_index in &self.matches {
             let location_match = &self.all_matches[match_index];
-            if last_path != Some(&location_match.path) {
+            if !self.kind.uses_reference_layout() && last_path != Some(&location_match.path) {
                 if last_path.is_some() {
                     entries.push(Entry::Separator);
                 }
@@ -776,6 +869,54 @@ impl PickerDelegate for LspLocationsDelegate {
         ))
     }
 
+    fn render_header(&self, _: &mut Window, _: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+        if !self.kind.uses_reference_layout() {
+            return None;
+        }
+        let first = self.all_matches.first()?;
+        let symbol = first
+            .display_text
+            .get(first.match_range.clone())
+            .unwrap_or_default();
+        let count = self.all_matches.len();
+        let label = if self.kind == LspPickerKind::TextMatches {
+            format!("{count} text matches shown")
+        } else {
+            format!("{count} usages")
+        };
+        Some(
+            h_flex()
+                .justify_between()
+                .px_3()
+                .py_1()
+                .child(Label::new(symbol.to_owned()))
+                .child(Label::new(label).color(Color::Muted))
+                .into_any_element(),
+        )
+    }
+
+    fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+        if !self.kind.uses_reference_layout() {
+            return None;
+        }
+        let path = &self.selected_location_match()?.path.path;
+        Some(
+            div()
+                .px_3()
+                .py_1()
+                .child(
+                    Label::new(
+                        path.display(self.project.read(cx).path_style(cx))
+                            .to_string(),
+                    )
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate_start(),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_match(
         &self,
         ix: usize,
@@ -849,6 +990,36 @@ impl PickerDelegate for LspLocationsDelegate {
                                 .min_w_0()
                                 .gap_2p5()
                                 .text_sm()
+                                .when(self.kind.uses_reference_layout(), |row| {
+                                    row.child(
+                                        h_flex()
+                                            .w(rems(12.))
+                                            .gap_1()
+                                            .overflow_x_hidden()
+                                            .when_some(
+                                                FileIcons::get_icon(
+                                                    location_match.path.path.as_std_path(),
+                                                    cx,
+                                                ),
+                                                |row, icon| {
+                                                    row.child(
+                                                        Icon::from_path(icon).size(IconSize::Small),
+                                                    )
+                                                },
+                                            )
+                                            .child(
+                                                Label::new(
+                                                    location_match
+                                                        .path
+                                                        .path
+                                                        .file_name()
+                                                        .unwrap_or_default()
+                                                        .to_string(),
+                                                )
+                                                .truncate(),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     h_flex()
                                         .w(rems(
@@ -920,8 +1091,6 @@ mod tests {
     use indoc::indoc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::{sync::Mutex, time::Duration};
-    use text::OffsetRangeExt as _;
-    use workspace::Item as _;
 
     async fn rust_cx(
         capabilities: lsp::ServerCapabilities,
@@ -1112,6 +1281,85 @@ mod tests {
         assert_eq!(matches(&mut cx, "lx"), 1);
         assert_eq!(matches(&mut cx, "zzzz"), 0);
         assert_eq!(matches(&mut cx, ""), 2);
+    }
+
+    #[gpui::test]
+    async fn test_cmd_click_unindexed_android_declaration(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        // Use the test grammar for the declaration-name capture supplied by the Kotlin extension.
+        let language = language::Language::new(
+            language::LanguageConfig {
+                name: "Kotlin".into(),
+                matcher: language::LanguageMatcher {
+                    path_suffixes: vec!["kt".into()],
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            Some(language::rust_lang().grammar().unwrap().ts_language.clone()),
+        )
+        .with_outline_query("(struct_item name: (type_identifier) @name) @item")
+        .unwrap();
+        let mut cx = EditorLspTestContext::new(
+            language,
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.update_global::<settings::SettingsStore, _>(|settings, cx| {
+            settings.update_user_settings(cx, |settings| {
+                settings.editor.lsp_results_location = Some(OpenResultsIn::Picker);
+                settings.editor.go_to_definition_fallback =
+                    Some(GoToDefinitionFallback::FindAllReferences);
+            });
+        });
+        let root = EditorLspTestContext::root_path();
+        let fs = cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().clone());
+        fs.as_fake()
+            .insert_file(
+                root.join("Caller.kt"),
+                b"val player = ImmAudioPlayback()
+val other = ImmAudioPlaybackState()"
+                    .to_vec(),
+            )
+            .await;
+        fs.as_fake()
+            .insert_file(root.join("notes.txt"), b"ImmAudioPlayback".to_vec())
+            .await;
+        let marked = "struct ImmAuˇdioPlayback;
+fn main() {}";
+        cx.set_state(marked);
+        let position = cx.pixel_position(marked);
+        cx.set_selections_state(
+            "struct ImmAudioPlayback;
+fn mainˇ() {}",
+        );
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(0, 12)
+                );
+                Ok(Some(references(
+                    params.text_document_position.text_document.uri,
+                    &[(0, 7, 23)],
+                )))
+            });
+
+        let modifiers = cx.read(Modifiers::secondary_key);
+        cx.simulate_click(position, modifiers);
+        cx.run_until_parked();
+        let modal = active_picker(&mut cx).expect("a single unverified match requires a choice");
+        cx.read(|cx| {
+            let delegate = &modal.read(cx).picker.read(cx).delegate;
+            assert_eq!(delegate.kind, LspPickerKind::TextMatches);
+            assert_eq!(delegate.all_matches.len(), 1);
+            assert_eq!(delegate.all_matches[0].path.path.as_unix_str(), "Caller.kt");
+        });
     }
 
     #[gpui::test]

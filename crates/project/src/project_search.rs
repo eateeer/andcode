@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::Context;
 use async_channel::{Receiver, Sender, bounded, unbounded};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use fs::{Fs, ReadSeek};
 use futures::FutureExt as _;
 use futures::{SinkExt, StreamExt, select_biased, stream::FuturesOrdered};
@@ -35,6 +35,10 @@ use crate::{
     search::{MatchPositionHint, SearchQuery, SearchResult},
     worktree_store::WorktreeStore,
 };
+
+mod text_index;
+pub(crate) use text_index::TextIndex;
+use text_index::{FileFilters, QueryGrams};
 
 pub struct Search {
     buffer_store: Entity<BufferStore>,
@@ -246,11 +250,29 @@ impl Search {
                             bounded(64);
                         let (sorted_search_results_tx, sorted_search_results_rx) = unbounded();
 
+                        let indexes = cx.update(|cx| {
+                            worktrees
+                                .iter()
+                                .filter_map(|tree| {
+                                    let id = tree.read(cx).id();
+                                    Some((
+                                        id,
+                                        self.worktree_store
+                                            .read(cx)
+                                            .text_indexes
+                                            .get(&id)?
+                                            .filters
+                                            .clone(),
+                                    ))
+                                })
+                                .collect()
+                        });
                         let (input_paths_tx, input_paths_rx) = unbounded();
                         let tasks = vec![
                             cx.spawn(Self::provide_search_paths(
                                 std::mem::take(worktrees),
                                 query.clone(),
+                                indexes,
                                 input_paths_tx,
                                 sorted_search_results_tx,
                                 tx.clone(),
@@ -445,6 +467,7 @@ impl Search {
     fn provide_search_paths(
         worktrees: Vec<Entity<Worktree>>,
         query: Arc<SearchQuery>,
+        indexes: HashMap<worktree::WorktreeId, FileFilters>,
         tx: Sender<InputPath>,
         results: Sender<oneshot::Receiver<(ProjectPath, MatchPositionHint)>>,
         results_tx: Sender<SearchResult>,
@@ -454,14 +477,77 @@ impl Search {
                 let gitignored_tracker = PathInclusionMatcher::new(query.clone());
                 let include_ignored = query.include_ignored();
                 for worktree in worktrees {
-                    let scan_complete = worktree.read_with(cx, |worktree, _| {
-                        worktree.as_local().map(|local| local.scan_complete())
+                    let index = worktree.read_with(cx, |tree, _| indexes.get(&tree.id()).cloned());
+                    let mut searched = HashMap::default();
+                    let scan_complete = worktree.read_with(cx, |tree, _| {
+                        tree.as_local().map(|local| local.scan_complete())
                     });
                     if let Some(scan_complete) = scan_complete {
-                        let mut scan_complete = pin!(scan_complete);
+                        let mut scan_complete = pin!(scan_complete.fuse());
                         if scan_complete.as_mut().now_or_never().is_none() {
                             _ = results_tx.send(SearchResult::WaitingForScan).await;
-                            scan_complete.await;
+                            // Coalesce scan notifications. Each iteration takes the newest snapshot,
+                            // so progress between subscribing and reading it cannot be lost.
+                            let (mut wake, mut updates) = postage::watch::channel::<()>();
+                            let _subscription = cx.update(|cx| {
+                                cx.subscribe(&worktree, move |_, event, _| {
+                                    if matches!(event, worktree::Event::UpdatedEntries(_)) {
+                                        *wake.borrow_mut() = ();
+                                    }
+                                })
+                            });
+                            let mut resume = None;
+                            loop {
+                                if !include_ignored {
+                                    let snapshot =
+                                        Arc::new(worktree.read_with(cx, |tree, _| tree.snapshot()));
+                                    let tx = tx.clone();
+                                    let results = results.clone();
+                                    let index = index.clone();
+                                    (resume, searched) = cx
+                                        .background_spawn(async move {
+                                            // A pending directory can still publish paths before later siblings.
+                                            // Emit the known prefix now to retain the usual path ordering.
+                                            let start =
+                                                resume.as_deref().unwrap_or(RelPath::empty());
+                                            let mut next = None;
+                                            for entry in snapshot
+                                                .traverse_from_path(true, true, false, start)
+                                            {
+                                                if entry.kind == worktree::EntryKind::PendingDir {
+                                                    next = Some(entry.path.clone());
+                                                    break;
+                                                }
+                                                if entry.is_file()
+                                                    && !searched.contains_key(&entry.id)
+                                                {
+                                                    if !Self::send_search_path(
+                                                        entry, &snapshot, &index, &tx, &results,
+                                                    )
+                                                    .await
+                                                    {
+                                                        break;
+                                                    }
+                                                    searched.insert(
+                                                        entry.id,
+                                                        (
+                                                            entry.path.clone(),
+                                                            entry.mtime,
+                                                            entry.size,
+                                                        ),
+                                                    );
+                                                }
+                                                next = Some(entry.path.clone());
+                                            }
+                                            (next, searched)
+                                        })
+                                        .await;
+                                }
+                                select_biased! {
+                                    _ = scan_complete.as_mut() => break,
+                                    _ = updates.next().fuse() => {},
+                                }
+                            }
                             _ = results_tx.send(SearchResult::Searching).await;
                         }
                     }
@@ -504,21 +590,18 @@ impl Search {
                     cx.background_executor()
                         .spawn(async move {
                             for entry in snapshot.files(include_ignored, 0) {
-                                let (should_scan_tx, should_scan_rx) = oneshot::channel();
-
-                                let Ok(_) = tx
-                                    .send(InputPath {
-                                        entry: entry.clone(),
-                                        snapshot: snapshot.clone(),
-                                        should_scan_tx,
-                                    })
+                                if searched.get(&entry.id).is_some_and(|(path, mtime, size)| {
+                                    path == &entry.path
+                                        && *mtime == entry.mtime
+                                        && *size == entry.size
+                                }) {
+                                    continue;
+                                }
+                                if !Self::send_search_path(entry, &snapshot, &index, &tx, &results)
                                     .await
-                                else {
+                                {
                                     return;
-                                };
-                                if results.send(should_scan_rx).await.is_err() {
-                                    return;
-                                };
+                                }
                             }
                         })
                         .await;
@@ -529,18 +612,43 @@ impl Search {
         }
     }
 
+    /// Connects each candidate to its ordered result slot before the next path is visited.
+    async fn send_search_path(
+        entry: &Entry,
+        snapshot: &Arc<Snapshot>,
+        index: &Option<FileFilters>,
+        tx: &Sender<InputPath>,
+        results: &Sender<oneshot::Receiver<(ProjectPath, MatchPositionHint)>>,
+    ) -> bool {
+        let (should_scan_tx, should_scan_rx) = oneshot::channel();
+        tx.send(InputPath {
+            entry: entry.clone(),
+            snapshot: snapshot.clone(),
+            index: index.clone(),
+            should_scan_tx,
+        })
+        .await
+        .is_ok()
+            && results.send(should_scan_rx).await.is_ok()
+    }
+
     async fn maintain_sorted_search_results(
         rx: Receiver<oneshot::Receiver<(ProjectPath, MatchPositionHint)>>,
         paths_for_full_scan: Sender<(ProjectPath, MatchPositionHint)>,
         limit: usize,
     ) {
         let mut rx = pin!(rx);
-        let mut matched = 0;
+        let mut matched = HashSet::default();
         while let Some(mut next_path_result) = rx.next().await {
             let Some((successful_path, line_hint)) = next_path_result.next().await else {
                 // This file did not produce a match, hence skip it.
                 continue;
             };
+            // A discovered file can change before the final snapshot. Retry earlier misses,
+            // but never open or count a successful candidate twice in the same search.
+            if !matched.insert(successful_path.clone()) {
+                continue;
+            }
             if paths_for_full_scan
                 .send((successful_path, line_hint))
                 .await
@@ -548,8 +656,7 @@ impl Search {
             {
                 return;
             };
-            matched += 1;
-            if matched >= limit {
+            if matched.len() >= limit {
                 break;
             }
         }
@@ -756,8 +863,10 @@ impl Worker {
         let mut find_first_match = pin!(confirm_contents_will_match_rx.fuse());
         let mut scan_path = pin!(input_paths_rx.fuse());
 
+        let grams = QueryGrams::new(&self.query);
         loop {
             let handler = RequestHandler {
+                grams: &grams,
                 query: &self.query,
                 open_entries: &self.open_buffers,
                 fs: fs.as_deref(),
@@ -798,6 +907,8 @@ impl Worker {
 }
 
 struct RequestHandler<'worker> {
+    /// Reuse the literal trigram hashes across this worker’s candidates.
+    grams: &'worker QueryGrams,
     query: &'worker SearchQuery,
     fs: Option<&'worker dyn Fs>,
     open_entries: &'worker HashMap<ProjectEntryId, Rope>,
@@ -916,6 +1027,7 @@ impl RequestHandler<'_> {
     async fn handle_scan_path(&self, req: InputPath) {
         _ = maybe!(async move {
             let InputPath {
+                index,
                 entry,
                 snapshot,
                 mut should_scan_tx,
@@ -957,6 +1069,12 @@ impl RequestHandler<'_> {
                     ))
                     .await?;
             } else {
+                if index
+                    .as_ref()
+                    .is_some_and(|index| index.excludes(&snapshot, &entry, self.grams))
+                {
+                    return Ok(());
+                }
                 self.confirm_contents_will_match_tx
                     .send(MatchingEntry {
                         should_scan_tx: should_scan_tx,
@@ -983,6 +1101,8 @@ fn is_utf8_prefix(bytes: &[u8]) -> bool {
 }
 
 struct InputPath {
+    /// Optional prefilter for unopened files in this local worktree.
+    index: Option<FileFilters>,
     entry: Entry,
     snapshot: Arc<Snapshot>,
     should_scan_tx: oneshot::Sender<(ProjectPath, MatchPositionHint)>,
