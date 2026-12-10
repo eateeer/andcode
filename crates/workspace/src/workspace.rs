@@ -12745,7 +12745,16 @@ pub async fn prepare_windows_to_quit(
     // session_id/window_id are up-to-date in the database.
     flush_windows_serialization(workspace_windows, cx).await;
 
-    // Gradle importers need time to persist their models after all save prompts are accepted.
+    shutdown_window_language_servers(workspace_windows, cx).await;
+
+    true
+}
+
+pub(crate) async fn shutdown_window_language_servers(
+    workspace_windows: &[WindowHandle<MultiWorkspace>],
+    cx: &mut AsyncApp,
+) {
+    // Language servers need time to persist their models before the short application quit deadline.
     let mut shutdowns = Vec::new();
     for window in workspace_windows {
         window
@@ -12753,17 +12762,17 @@ pub async fn prepare_windows_to_quit(
                 for workspace in multi_workspace.workspaces() {
                     let project = workspace.read(cx).project().read(cx);
                     if project.is_local() {
-                        shutdowns.push(project.lsp_store().update(cx, |store, cx| {
-                            store.shutdown_android_importers(cx)
-                        }));
+                        shutdowns.push(
+                            project
+                                .lsp_store()
+                                .update(cx, |store, cx| store.shutdown_for_project_close(cx)),
+                        );
                     }
                 }
             })
             .log_err();
     }
     futures::future::join_all(shutdowns).await;
-
-    true
 }
 
 pub(crate) async fn prepare_window_to_close(

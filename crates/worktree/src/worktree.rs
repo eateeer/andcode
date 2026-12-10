@@ -145,6 +145,7 @@ pub struct LocalWorktree {
     is_scanning: (watch::Sender<bool>, watch::Receiver<bool>),
     snapshot_subscriptions: VecDeque<(usize, oneshot::Sender<()>)>,
     _background_scanner_tasks: Vec<Task<()>>,
+    closed: bool,
     update_observer: Option<UpdateObservationState>,
     fs: Arc<dyn Fs>,
     fs_case_sensitive: bool,
@@ -618,6 +619,7 @@ impl Worktree {
                 scan_requests_tx,
                 path_prefixes_to_scan_tx,
                 _background_scanner_tasks: Vec::new(),
+                closed: false,
                 fs,
                 fs_case_sensitive,
                 visible,
@@ -1342,7 +1344,19 @@ impl LocalWorktree {
         self.fs_case_sensitive
     }
 
+    pub fn stop_background_scanners(&mut self) {
+        self.closed = true;
+        self._background_scanner_tasks.clear();
+        self.scan_requests_tx.close();
+        self.path_prefixes_to_scan_tx.close();
+        self.snapshot_subscriptions.clear();
+        *self.is_scanning.0.borrow_mut() = false;
+    }
+
     fn restart_background_scanners(&mut self, cx: &Context<Worktree>) {
+        if self.closed {
+            return;
+        }
         let (scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
         let (path_prefixes_to_scan_tx, path_prefixes_to_scan_rx) = async_channel::unbounded();
         self.scan_requests_tx = scan_requests_tx;

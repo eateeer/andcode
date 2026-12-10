@@ -12,6 +12,9 @@ workspace = true
 path = "src/agent_settings.rs"
 doctest = false
 
+[features]
+upstream-ai = []
+
 [dependencies]
 anyhow.workspace = true
 collections.workspace = true

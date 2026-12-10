@@ -621,6 +621,14 @@ impl MultiWorkspace {
 
             crate::flush_windows_serialization(&[window_handle], cx).await;
 
+            let quits_app = cx.update(|cx| {
+                cx.windows().len() == 1
+                    && crate::workspace_settings::closing_last_window_quits_app(cx)
+            });
+            if quits_app {
+                crate::shutdown_window_language_servers(&[window_handle], cx).await;
+            }
+
             window_handle
                 .update(cx, |_, window, _cx| {
                     window.remove_window();

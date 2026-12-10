@@ -369,9 +369,12 @@ impl RunControls {
         };
         let registry = project.read(cx).languages().clone();
         let store = project.read(cx).lsp_store().downgrade();
+        let tree = tree.downgrade();
         cx.spawn(async move |_, cx| {
             scan.await;
-            let snapshot = tree.read_with(cx, |tree, _| tree.snapshot());
+            let Ok(snapshot) = tree.read_with(cx, |tree, _| tree.snapshot()) else {
+                return;
+            };
             let worktree_id = snapshot.id();
             let source = cx
                 .background_spawn(async move {

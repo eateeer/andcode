@@ -2,7 +2,6 @@ mod components;
 mod page_data;
 pub mod pages;
 
-use agent_skills::SkillIndex;
 use anyhow::{Context as _, Result};
 use cloud_api_types::OrganizationConfiguration;
 use editor::{Editor, EditorEvent};
@@ -18,7 +17,7 @@ use gpui::{
 
 use language::Buffer;
 use platform_title_bar::PlatformTitleBar;
-use project::{DisableAiSettings, Project, ProjectPath, Worktree, WorktreeId};
+use project::{Project, ProjectPath, Worktree, WorktreeId};
 use release_channel::ReleaseChannel;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -31,7 +30,6 @@ use std::{
     collections::{HashMap, HashSet},
     num::{NonZero, NonZeroU32},
     ops::Range,
-    path::PathBuf,
     rc::Rc,
     sync::{Arc, LazyLock, RwLock},
     time::Duration,
@@ -49,18 +47,12 @@ use workspace::{
     client_side_decorations,
 };
 use zed_actions::{
-    AGENT_SKILLS_SETTINGS_PATH, OpenProjectSettings, OpenSettings, OpenSettingsAt,
-    OpenSettingsAtTarget, OpenSettingsPage,
+    OpenProjectSettings, OpenSettings, OpenSettingsAt, OpenSettingsAtTarget, OpenSettingsPage,
 };
 
 use crate::components::{
     EnumVariantDropdown, NumberField, NumberFieldMode, NumberFieldType, SettingsInputField,
-    SettingsSectionHeader, font_picker, icon_theme_picker, render_ollama_model_picker,
-    text_field_a11y_state, theme_picker,
-};
-use crate::pages::{
-    CustomAgentForm, LlmProviderForm, McpServerForm, render_input_audio_device_dropdown,
-    render_output_audio_device_dropdown,
+    SettingsSectionHeader, font_picker, icon_theme_picker, text_field_a11y_state, theme_picker,
 };
 
 const NAVBAR_CONTAINER_TAB_INDEX: isize = 0;
@@ -455,13 +447,6 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &OpenSettings, cx| {
         open_settings_editor(None, None, None, cx);
     });
-    cx.on_action(|_: &zed_actions::assistant::OpenSkillCreator, cx| {
-        open_skill_creator(pages::SkillCreatorOpenMode::Form, None, cx);
-    });
-    cx.on_action(|_: &zed_actions::assistant::CreateSkillFromUrl, cx| {
-        let initial_url = pages::skill_url_from_clipboard(cx);
-        open_skill_creator(pages::SkillCreatorOpenMode::Url { initial_url }, None, cx);
-    });
 
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
         workspace
@@ -500,24 +485,7 @@ pub fn init(cx: &mut App) {
                             .then_some(tree.read(cx).id())
                     });
                 open_settings_editor(None, target_worktree_id, window_handle, cx);
-            })
-            .register_action(
-                |_, _: &zed_actions::assistant::OpenSkillCreator, window, cx| {
-                    let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-                    open_skill_creator(pages::SkillCreatorOpenMode::Form, window_handle, cx);
-                },
-            )
-            .register_action(
-                |_, _: &zed_actions::assistant::CreateSkillFromUrl, window, cx| {
-                    let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-                    let initial_url = pages::skill_url_from_clipboard(cx);
-                    open_skill_creator(
-                        pages::SkillCreatorOpenMode::Url { initial_url },
-                        window_handle,
-                        cx,
-                    );
-                },
-            );
+            });
     })
     .detach();
 }
@@ -673,15 +641,10 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::WindowButtonLayoutContentDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::ScanSymlinksSetting>(render_dropdown)
         .add_basic_renderer::<settings::FontSize>(render_editable_number_field)
-        .add_basic_renderer::<settings::OllamaModelName>(render_ollama_model_picker)
         .add_basic_renderer::<settings::SemanticTokens>(render_dropdown)
         .add_basic_renderer::<settings::DocumentFoldingRanges>(render_dropdown)
         .add_basic_renderer::<settings::DocumentSymbols>(render_dropdown)
-        .add_basic_renderer::<settings::AudioInputDeviceName>(render_input_audio_device_dropdown)
-        .add_basic_renderer::<settings::AudioOutputDeviceName>(render_output_audio_device_dropdown)
-        .add_basic_renderer::<settings::TerminalBell>(render_dropdown)
-        // please semicolon stay on next line
-        ;
+        .add_basic_renderer::<settings::TerminalBell>(render_dropdown);
 }
 
 #[derive(Clone, Copy)]
@@ -834,16 +797,6 @@ fn open_settings_editor_at_target(
         } else if target_file.is_some() {
             cx.notify();
         }
-    });
-}
-
-pub fn open_skill_creator(
-    open_mode: pages::SkillCreatorOpenMode,
-    workspace_handle: Option<WindowHandle<MultiWorkspace>>,
-    cx: &mut App,
-) {
-    open_settings_editor_with(workspace_handle, cx, |settings_window, window, cx| {
-        settings_window.navigate_to_skill_creator(open_mode, window, cx);
     });
 }
 
@@ -1032,37 +985,8 @@ pub struct SettingsWindow {
     list_state: ListState,
     bottom_spacer_height: Pixels,
     shown_errors: HashSet<String>,
-    pub(crate) hidden_deleted_skills: HashSet<crate::pages::DeletedSkill>,
     pub(crate) regex_validation_error: Option<String>,
-    pub(crate) sandbox_host_validation_error: Option<String>,
     last_copied_link_path: Option<&'static str>,
-    /// Cached configuration views per provider, created lazily.
-    pub(crate) provider_configuration_views:
-        HashMap<language_model::LanguageModelProviderId, gpui::AnyView>,
-    /// The provider whose configuration sub-page is currently open, if any.
-    pub(crate) configuring_provider: Option<language_model::LanguageModelProviderId>,
-    /// Directory path of the skill whose share link was most recently copied,
-    /// used to show a transient "copied" checkmark on its share button.
-    pub(crate) last_copied_skill_directory_path: Option<PathBuf>,
-    /// State for the active "add OpenAI/Anthropic-compatible provider" form sub-page, if open.
-    pub(crate) llm_provider_form: Option<LlmProviderForm>,
-    /// Stable focus handle for the LLM "Add Provider" button, so it can show a
-    /// focus ring when the page auto-focuses it on open (which happens via mouse,
-    /// where `focus_visible` styling would otherwise be suppressed).
-    pub(crate) llm_provider_add_focus_handle: FocusHandle,
-    /// State for the active "add/edit custom MCP server" form sub-page, if open.
-    pub(crate) mcp_server_form: Option<McpServerForm>,
-    /// Stable focus handle for the MCP "Add Server" button, so it can show a
-    /// focus ring when the page auto-focuses it on open (which happens via mouse,
-    /// where `focus_visible` styling would otherwise be suppressed).
-    pub(crate) mcp_add_server_focus_handle: FocusHandle,
-    /// State for the active "add/edit custom external agent" form sub-page, if open.
-    pub(crate) custom_agent_form: Option<CustomAgentForm>,
-    /// Stable focus handle for the external agents "Add Agent" button, so it can
-    /// show a focus ring when the page auto-focuses it on open (which happens via
-    /// mouse, where `focus_visible` styling would otherwise be suppressed).
-    pub(crate) external_agent_add_focus_handle: FocusHandle,
-    skill_creator_page: Option<(Entity<pages::SkillCreatorPage>, Subscription)>,
 }
 
 struct SearchDocument {
@@ -1720,7 +1644,6 @@ impl PartialEq for SettingItem {
 #[derive(Clone, PartialEq, Default)]
 enum SubPageType {
     Language,
-    SkillCreator,
     #[default]
     Other,
 }
@@ -1894,42 +1817,6 @@ impl SettingsWindow {
         })
         .detach();
 
-        cx.observe_global_in::<SkillIndex>(window, |this, _window, cx| {
-            if let Some(skill_index) = cx.try_global::<SkillIndex>() {
-                this.hidden_deleted_skills.retain(|deleted_skill| {
-                    let is_deleted_skill = |skill: &agent_skills::Skill| {
-                        skill.directory_path == deleted_skill.directory_path
-                    };
-                    match deleted_skill.remote_project_id {
-                        Some(project_id) => skill_index
-                            .remote_global_skills
-                            .get(&project_id)
-                            .is_some_and(|skills| skills.iter().any(is_deleted_skill)),
-                        None => skill_index
-                            .global_skills
-                            .iter()
-                            .chain(
-                                skill_index
-                                    .project_skills
-                                    .iter()
-                                    .flat_map(|group| group.skills.iter()),
-                            )
-                            .any(is_deleted_skill),
-                    }
-                });
-            } else {
-                this.hidden_deleted_skills.clear();
-            }
-            cx.notify();
-        })
-        .detach();
-
-        let language_model_registry = language_model::LanguageModelRegistry::global(cx);
-        cx.subscribe(&language_model_registry, |_, _, _event, cx| {
-            cx.notify();
-        })
-        .detach();
-
         cx.on_window_closed(|cx, _window_id| {
             if let Some(existing_window) = cx
                 .windows()
@@ -2076,22 +1963,11 @@ impl SettingsWindow {
                 .tab_stop(false),
             search_index: None,
             shown_errors: HashSet::default(),
-            hidden_deleted_skills: HashSet::default(),
             regex_validation_error: None,
-            sandbox_host_validation_error: None,
+
             list_state,
             bottom_spacer_height: px(0.),
             last_copied_link_path: None,
-            provider_configuration_views: HashMap::default(),
-            configuring_provider: None,
-            last_copied_skill_directory_path: None,
-            llm_provider_form: None,
-            llm_provider_add_focus_handle: cx.focus_handle(),
-            mcp_server_form: None,
-            mcp_add_server_focus_handle: cx.focus_handle(),
-            custom_agent_form: None,
-            external_agent_add_focus_handle: cx.focus_handle(),
-            skill_creator_page: None,
         };
 
         this.fetch_files(window, cx);
@@ -2710,7 +2586,6 @@ impl SettingsWindow {
     fn open_navbar_entry_page(&mut self, navbar_entry: usize) {
         // Navigating to another page dismisses the transient "copied share
         // link" checkmark shown on a Skills page row.
-        self.last_copied_skill_directory_path = None;
 
         if !self.is_nav_entry_visible(navbar_entry) {
             self.open_first_nav_page();
@@ -2836,8 +2711,6 @@ impl SettingsWindow {
         if let SettingsUiFile::Project((_, _)) = &self.current_file {
             telemetry::event!("Setting Project Clicked");
         }
-
-        self.last_copied_skill_directory_path = None;
 
         let sub_page_stack = std::mem::take(&mut self.sub_page_stack);
         self.build_ui(window, cx);
@@ -3786,20 +3659,6 @@ impl SettingsWindow {
         self.render_sub_page_items_in(page_content, items, false, window, cx)
     }
 
-    fn render_sub_page_items_section<'a, Items>(
-        &self,
-        items: Items,
-        is_inline_section: bool,
-        window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
-    ) -> impl IntoElement
-    where
-        Items: Iterator<Item = (usize, &'a SettingsPageItem)>,
-    {
-        let page_content = v_flex().id("settings-ui-sub-page-section").size_full();
-        self.render_sub_page_items_in(page_content, items, is_inline_section, window, cx)
-    }
-
     fn render_sub_page_items_in<'a, Items>(
         &self,
         page_content: Stateful<Div>,
@@ -3876,13 +3735,6 @@ impl SettingsWindow {
         let page_content;
 
         if let Some(current_sub_page) = self.sub_page_stack.last() {
-            let is_skills_page =
-                current_sub_page.link.json_path == Some(AGENT_SKILLS_SETTINGS_PATH);
-            let is_llm_providers_page = current_sub_page.link.json_path == Some("llm_providers")
-                && current_sub_page.link.title.as_ref() == "LLM Providers";
-            let is_external_agents_page = current_sub_page.link.json_path == Some("agent_servers");
-            let is_mcp_servers_page = current_sub_page.link.json_path == Some("context_servers");
-
             page_header = h_flex()
                 .w_full()
                 .min_w_0()
@@ -3919,29 +3771,6 @@ impl SettingsWindow {
                                         this.open_current_settings_file(window, cx);
                                     })),
                             )
-                        })
-                        .when(is_llm_providers_page, |this| {
-                            this.child(pages::render_add_llm_provider_popover(self, window, cx))
-                        })
-                        .when(is_skills_page, |this| {
-                            this.child(
-                                Button::new("open-skill-creator", "Create Skill")
-                                    .tab_index(0_isize)
-                                    .style(ButtonStyle::OutlinedGhost)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_skill_creator_sub_page(
-                                            pages::SkillCreatorOpenMode::Form,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                        .when(is_external_agents_page, |this| {
-                            this.child(pages::render_add_agent_popover(self, window, cx))
-                        })
-                        .when(is_mcp_servers_page, |this| {
-                            this.child(pages::render_add_server_popover(self, window, cx))
                         }),
                 )
                 .into_any_element();
@@ -4403,10 +4232,8 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) {
-        self.sandbox_host_validation_error = None;
         self.sub_page_stack
             .push(SubPage::new(sub_page_link, section_header));
-        self.retry_llm_provider_authentication(cx);
         self.content_focus_handle.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -4442,102 +4269,6 @@ impl SettingsWindow {
         self.push_sub_page(sub_page_link, section_header.into(), window, cx);
     }
 
-    pub(crate) fn skill_creator_page(&self) -> Option<Entity<pages::SkillCreatorPage>> {
-        self.skill_creator_page
-            .as_ref()
-            .map(|(page, _)| page.clone())
-    }
-
-    /// If the creator is already the active sub-page, the open mode is applied
-    /// to the existing form instead
-    pub fn open_skill_creator_sub_page(
-        &mut self,
-        open_mode: pages::SkillCreatorOpenMode,
-        window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
-    ) {
-        let creator_is_active_sub_page = self
-            .sub_page_stack
-            .last()
-            .is_some_and(|sub_page| sub_page.link.r#type == SubPageType::SkillCreator);
-
-        if creator_is_active_sub_page && let Some((page, _)) = &self.skill_creator_page {
-            let page = page.clone();
-            page.update(cx, |page, cx| page.apply_open_mode(open_mode, window, cx));
-            return;
-        }
-
-        let settings_window = cx.weak_entity();
-        let page = cx.new(|cx| pages::SkillCreatorPage::new(settings_window, window, cx));
-
-        let subscription =
-            cx.subscribe_in(
-                &page,
-                window,
-                |this, _page, event: &pages::SkillCreatorEvent, window, cx| match event {
-                    pages::SkillCreatorEvent::Dismissed | pages::SkillCreatorEvent::Saved => {
-                        if this.sub_page_stack.last().is_some_and(|sub_page| {
-                            sub_page.link.r#type == SubPageType::SkillCreator
-                        }) {
-                            this.pop_sub_page(window, cx);
-                        }
-                    }
-                },
-            );
-
-        self.skill_creator_page = Some((page.clone(), subscription));
-
-        let sub_page_link = SubPageLink {
-            title: "Create Skill".into(),
-            r#type: SubPageType::SkillCreator,
-            description: None,
-            search_aliases: &[],
-            json_path: None,
-            in_json: false,
-            files: USER | PROJECT,
-            render: pages::render_skill_creator_page,
-        };
-
-        self.push_sub_page(sub_page_link, "Agent".into(), window, cx);
-
-        let creating_from_url = !matches!(open_mode, pages::SkillCreatorOpenMode::Url { .. });
-        page.update(cx, |page, cx| {
-            page.apply_open_mode(open_mode, window, cx);
-        });
-        if creating_from_url {
-            let name_editor_focus_handle = page.read(cx).name_editor_focus_handle(cx);
-            window.focus(&name_editor_focus_handle, cx);
-        }
-    }
-
-    pub fn navigate_to_skill_creator(
-        &mut self,
-        open_mode: pages::SkillCreatorOpenMode,
-        window: &mut Window,
-        cx: &mut Context<SettingsWindow>,
-    ) {
-        self.sub_page_stack.clear();
-        let skills_page_index = self.pages.iter().position(|page| {
-            page.items.iter().any(|item| {
-                matches!(
-                    item,
-                    SettingsPageItem::SubPageLink(link)
-                        if link.json_path == Some(AGENT_SKILLS_SETTINGS_PATH)
-                )
-            })
-        });
-        if let Some(page_index) = skills_page_index
-            && let Some(navbar_entry_index) = self
-                .navbar_entries
-                .iter()
-                .position(|entry| entry.page_index == page_index && entry.is_root)
-        {
-            self.open_navbar_entry_page(navbar_entry_index);
-        }
-        self.navigate_to_sub_page(AGENT_SKILLS_SETTINGS_PATH, window, cx);
-        self.open_skill_creator_sub_page(open_mode, window, cx);
-    }
-
     /// Navigate to a sub-page by its json_path.
     /// Returns true if the sub-page was found and pushed, false otherwise.
     pub fn navigate_to_sub_page(
@@ -4569,32 +4300,10 @@ impl SettingsWindow {
 
     pub(crate) fn pop_sub_page(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.regex_validation_error = None;
-        self.sandbox_host_validation_error = None;
-        if let Some(popped) = self.sub_page_stack.pop()
-            && popped.link.r#type == SubPageType::SkillCreator
-        {
-            self.skill_creator_page = None;
-        }
-        self.retry_llm_provider_authentication(cx);
+
+        self.sub_page_stack.pop();
         self.content_focus_handle.focus_handle(cx).focus(window, cx);
         cx.notify();
-    }
-
-    fn retry_llm_provider_authentication(&self, cx: &mut Context<Self>) {
-        if self.sub_page_stack.last().is_some_and(|sub_page| {
-            sub_page.link.json_path == Some("llm_providers")
-                && sub_page.link.title.as_ref() == "LLM Providers"
-        }) && !DisableAiSettings::get_global(cx).disable_ai
-        {
-            language_model::LanguageModelRegistry::global(cx)
-                .update(cx, |registry, cx| registry.retry_authentication(cx));
-        }
-    }
-
-    pub(crate) fn active_project(&self, cx: &App) -> Option<Entity<Project>> {
-        let original_window = self.original_window.as_ref()?;
-        let multi_workspace = original_window.read(cx).ok()?;
-        Some(multi_workspace.workspace().read(cx).project().clone())
     }
 
     fn focus_file_at_index(&mut self, index: usize, window: &mut Window, cx: &mut App) {
@@ -5455,9 +5164,6 @@ fn render_icon_theme_picker(
 pub mod test {
 
     use super::*;
-    use credentials_provider::test_support::FakeCredentialsProvider;
-    use language_model::{ApiKeyState, EnvVar, LanguageModelProviderState, LanguageModelRegistry};
-    use language_models::provider::open_ai_compatible::OpenAiCompatibleLanguageModelProvider;
 
     impl SettingsWindow {
         fn navbar_entry(&self) -> usize {
@@ -5508,20 +5214,9 @@ pub mod test {
                 list_state: ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
                 bottom_spacer_height: px(0.),
                 shown_errors: HashSet::default(),
-                hidden_deleted_skills: HashSet::default(),
                 regex_validation_error: None,
-                sandbox_host_validation_error: None,
+
                 last_copied_link_path: None,
-                provider_configuration_views: HashMap::default(),
-                configuring_provider: None,
-                last_copied_skill_directory_path: None,
-                llm_provider_form: None,
-                llm_provider_add_focus_handle: cx.focus_handle(),
-                mcp_server_form: None,
-                mcp_add_server_focus_handle: cx.focus_handle(),
-                custom_agent_form: None,
-                external_agent_add_focus_handle: cx.focus_handle(),
-                skill_creator_page: None,
             }
         }
     }
@@ -5648,20 +5343,9 @@ pub mod test {
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
             bottom_spacer_height: px(0.),
             shown_errors: HashSet::default(),
-            hidden_deleted_skills: HashSet::default(),
             regex_validation_error: None,
-            sandbox_host_validation_error: None,
+
             last_copied_link_path: None,
-            provider_configuration_views: HashMap::default(),
-            configuring_provider: None,
-            last_copied_skill_directory_path: None,
-            llm_provider_form: None,
-            llm_provider_add_focus_handle: cx.focus_handle(),
-            mcp_server_form: None,
-            mcp_add_server_focus_handle: cx.focus_handle(),
-            custom_agent_form: None,
-            external_agent_add_focus_handle: cx.focus_handle(),
-            skill_creator_page: None,
         };
 
         settings_window.build_filter_table();
@@ -5795,20 +5479,22 @@ pub mod test {
         cx.run_until_parked();
         let list_state =
             settings_window.read_with(cx, |settings_window, _| settings_window.list_state.clone());
+        let header_offset =
+            settings_window.read_with(cx, |_, cx| ThemeSettings::get_global(cx).ui_font_size(cx));
         let first_setting_height = list_state.bounds_for_item(2).unwrap().size.height;
         assert!(first_setting_height > list_state.viewport_bounds().size.height);
         settings_window.update(cx, |settings_window, cx| {
             assert_eq!(settings_window.bottom_spacer_height, px(0.));
             list_state.scroll_to(gpui::ListOffset {
                 item_ix: 2,
-                offset_in_item: first_setting_height - px(22.),
+                offset_in_item: first_setting_height - header_offset,
             });
             cx.notify();
         });
         cx.run_until_parked();
         assert_eq!(
             list_state.bounds_for_item(3).unwrap().top() - list_state.viewport_bounds().top(),
-            px(22.)
+            header_offset
         );
         settings_window.read_with(cx, |settings_window, _| {
             assert_eq!(settings_window.navbar_entry, 2);
@@ -5822,7 +5508,7 @@ pub mod test {
             if width == px(600.) {
                 assert!(header_bounds.top() > viewport.bottom());
             } else {
-                assert_eq!(header_bounds.top() - viewport.top(), px(22.));
+                assert_eq!(header_bounds.top() - viewport.top(), header_offset);
             }
             settings_window.read_with(cx, |settings_window, _| {
                 assert_eq!(settings_window.bottom_spacer_height, px(0.));
@@ -6965,779 +6651,39 @@ pub mod test {
     }
 
     #[gpui::test]
-    async fn test_skills_page_scope_switch_updates_displayed_skills(cx: &mut gpui::TestAppContext) {
-        use agent_skills::{
-            ProjectSkillGroup, Skill, SkillScopeId, SkillSource, load_skills_from_directory,
-        };
-        use project::Project;
-        use serde_json::json;
-        use std::path::Path;
-
-        cx.update(|cx| {
-            register_settings(cx);
-        });
-
+    async fn open_settings_at_shows_requested_field(cx: &mut gpui::TestAppContext) {
         let app_state = cx.update(|cx| {
-            let app_state = AppState::test(cx);
-            AppState::set_global(app_state.clone(), cx);
-            app_state
-        });
-
-        let fake_fs = app_state.fs.as_fake();
-
-        fake_fs
-            .insert_tree(
-                "/global-skills",
-                json!({
-                    "global-skill": {
-                        "SKILL.md": "---\nname: global-skill\ndescription: A user level skill\n---\n\nGlobal instructions."
-                    }
-                }),
-            )
-            .await;
-
-        fake_fs
-            .insert_tree(
-                "/project",
-                json!({
-                    ".agents": {
-                        "skills": {
-                            "project-skill": {
-                                "SKILL.md": "---\nname: project-skill\ndescription: A project level skill\n---\n\nProject instructions."
-                            }
-                        }
-                    },
-                    "main.rs": "fn main() {}"
-                }),
-            )
-            .await;
-
-        let project = cx.update(|cx| {
-            Project::local(
-                app_state.client.clone(),
-                app_state.managed_resources.clone(),
-                app_state.user_store.clone(),
-                app_state.languages.clone(),
-                app_state.fs.clone(),
-                None,
-                project::LocalProjectFlags::default(),
-                cx,
-            )
-        });
-
-        let (worktree, _) = project
-            .update(cx, |project, cx| {
-                project.find_or_create_worktree("/project", true, cx)
-            })
-            .await
-            .expect("Failed to create worktree");
-        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
-
-        // Load both skills from the fake filesystem the same way the agent
-        // does, then publish them as the global skill index.
-        let fs = app_state.fs.clone();
-        let global_skills: Vec<Skill> =
-            load_skills_from_directory(&fs, Path::new("/global-skills"), SkillSource::Global)
-                .await
-                .into_iter()
-                .map(|result| result.expect("global skill should load"))
-                .collect();
-        let project_skills: Vec<Skill> = load_skills_from_directory(
-            &fs,
-            Path::new("/project/.agents/skills"),
-            SkillSource::ProjectLocal {
-                worktree_id: SkillScopeId(worktree_id.to_usize()),
-                worktree_root_name: "project".into(),
-            },
-        )
-        .await
-        .into_iter()
-        .map(|result| result.expect("project skill should load"))
-        .collect();
-        assert_eq!(global_skills.len(), 1);
-        assert_eq!(project_skills.len(), 1);
-
-        cx.update(|cx| {
-            cx.set_global(SkillIndex {
-                global_skills,
-                remote_global_skills: Default::default(),
-                project_skills: vec![ProjectSkillGroup {
-                    worktree_id: SkillScopeId(worktree_id.to_usize()),
-                    worktree_root_name: "project".into(),
-                    skills: project_skills,
-                }],
-            });
-        });
-
-        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
-            let workspace = cx.new(|cx| {
-                Workspace::new(
-                    Default::default(),
-                    project.clone(),
-                    app_state.clone(),
-                    window,
-                    cx,
-                )
-            });
-            MultiWorkspace::new(workspace, window, cx)
-        });
-        let workspace_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
-
-        cx.run_until_parked();
-
-        let (settings_window, cx) = cx
-            .add_window_view(|window, cx| SettingsWindow::new(Some(workspace_handle), window, cx));
-
-        cx.run_until_parked();
-
-        settings_window.update_in(cx, |settings_window, window, cx| {
-            fn displayed_skill_names(settings_window: &SettingsWindow, cx: &App) -> Vec<String> {
-                crate::pages::displayed_skills(settings_window, None, cx)
-                    .iter()
-                    .map(|skill| skill.name.to_string())
-                    .collect()
-            }
-
-            assert_eq!(settings_window.current_file, SettingsUiFile::User);
-            assert!(
-                settings_window.navigate_to_sub_page(AGENT_SKILLS_SETTINGS_PATH, window, cx),
-                "Skills sub-page should exist"
-            );
-            assert_eq!(displayed_skill_names(settings_window, cx), ["global-skill"]);
-
-            let project_file_index = settings_window
-                .files
-                .iter()
-                .position(|(file, _)| file.worktree_id() == Some(worktree_id))
-                .expect("project settings file should be listed");
-            settings_window.change_file_in_sub_page(project_file_index, window, cx);
-
-            assert_eq!(
-                settings_window.current_file.worktree_id(),
-                Some(worktree_id)
-            );
-            assert_eq!(
-                settings_window.sub_page_stack.len(),
-                1,
-                "Skills sub-page should stay open when switching scope"
-            );
-            assert_eq!(settings_window.sub_page_stack[0].link.title, "Skills");
-            assert_eq!(
-                displayed_skill_names(settings_window, cx),
-                ["project-skill"]
-            );
-
-            let user_file_index = settings_window
-                .files
-                .iter()
-                .position(|(file, _)| file == &SettingsUiFile::User)
-                .expect("user settings file should be listed");
-            settings_window.change_file_in_sub_page(user_file_index, window, cx);
-
-            assert_eq!(settings_window.current_file, SettingsUiFile::User);
-            assert_eq!(settings_window.sub_page_stack.len(), 1);
-            assert_eq!(displayed_skill_names(settings_window, cx), ["global-skill"]);
-        });
-    }
-
-    /// The project's fs is separate from the host's, so tests can tell which one was used.
-    async fn init_project_skill_test(
-        cx: &mut gpui::TestAppContext,
-    ) -> (
-        Entity<SettingsWindow>,
-        &mut gpui::VisualTestContext,
-        Arc<fs::FakeFs>,
-        Arc<fs::FakeFs>,
-        project::WorktreeId,
-    ) {
-        use project::Project;
-        use serde_json::json;
-
-        cx.update(|cx| {
             register_settings(cx);
-        });
-        let app_state = cx.update(|cx| {
-            let app_state = AppState::test(cx);
-            AppState::set_global(app_state.clone(), cx);
-            app_state
-        });
-
-        let host_fs = app_state.fs.as_fake();
-        host_fs
-            .insert_tree(
-                "/project",
-                json!({ ".agents": { "skills": { "my-skill": { "SKILL.md": "host copy" } } } }),
-            )
-            .await;
-        let project_fs = fs::FakeFs::new(cx.executor());
-        project_fs
-            .insert_tree(
-                "/project",
-                json!({ ".agents": { "skills": { "my-skill": { "SKILL.md": "project copy" } } } }),
-            )
-            .await;
-
-        let project = Project::test(project_fs.clone(), ["/project".as_ref()], cx).await;
-        let worktree_id = project.read_with(cx, |project, cx| {
-            project.worktrees(cx).next().unwrap().read(cx).id()
-        });
-
-        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
-            let workspace = cx.new(|cx| {
-                Workspace::new(
-                    Default::default(),
-                    project.clone(),
-                    app_state.clone(),
-                    window,
-                    cx,
-                )
-            });
-            MultiWorkspace::new(workspace, window, cx)
-        });
-        let workspace_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
-        cx.run_until_parked();
-
-        let (settings_window, cx) = cx
-            .add_window_view(|window, cx| SettingsWindow::new(Some(workspace_handle), window, cx));
-        cx.run_until_parked();
-
-        (settings_window, cx, project_fs, host_fs, worktree_id)
-    }
-
-    fn project_skill(worktree_id: project::WorktreeId, name: &str) -> agent_skills::Skill {
-        let directory_path = PathBuf::from(format!("/project/.agents/skills/{name}"));
-        agent_skills::Skill {
-            name: name.to_string(),
-            description: String::new(),
-            source: agent_skills::SkillSource::ProjectLocal {
-                worktree_id: agent_skills::SkillScopeId(worktree_id.to_usize()),
-                worktree_root_name: "project".into(),
-            },
-            skill_file_path: directory_path.join("SKILL.md"),
-            directory_path,
-            load_warnings: Vec::new(),
-            disable_model_invocation: false,
-            embedded_body: None,
-        }
-    }
-
-    #[gpui::test]
-    async fn test_skills_page_lists_the_remote_global_skills_of_a_remote_project(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
-            init_project_skill_test(cx).await;
-        let mut local_skill = project_skill(worktree_id, "local-skill");
-        local_skill.source = agent_skills::SkillSource::Global;
-        let mut remote_skill = project_skill(worktree_id, "remote-skill");
-        remote_skill.source = agent_skills::SkillSource::Global;
-        // Stands in for a remote project; only its identity matters here.
-        let project = settings_window
-            .read_with(cx, |settings_window, cx| settings_window.active_project(cx))
-            .expect("settings should have the original window's project");
-        cx.update(|_window, cx| {
-            cx.set_global(SkillIndex {
-                global_skills: vec![local_skill],
-                remote_global_skills: [(project.entity_id(), vec![remote_skill])]
-                    .into_iter()
-                    .collect(),
-                project_skills: Vec::new(),
-            });
-        });
-
-        settings_window.read_with(cx, |settings_window, cx| {
-            let displayed_names = |remote_project| {
-                crate::pages::displayed_skills(settings_window, remote_project, cx)
-                    .into_iter()
-                    .map(|skill| skill.name)
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(displayed_names(None), ["local-skill"]);
-            assert_eq!(displayed_names(Some(&project)), ["remote-skill"]);
-        });
-    }
-
-    #[gpui::test]
-    async fn test_project_skill_share_link_reads_through_project(cx: &mut gpui::TestAppContext) {
-        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
-            init_project_skill_test(cx).await;
-        let skill = project_skill(worktree_id, "my-skill");
-
-        settings_window
-            .update(cx, |settings_window, cx| {
-                crate::pages::copy_skill_share_link(&skill, None, settings_window, cx)
-            })
-            .await;
-
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some(agent_skills::encode_skill_share_link("project copy"))
-        );
-        settings_window.read_with(cx, |settings_window, _| {
-            assert_eq!(
-                settings_window.last_copied_skill_directory_path,
-                Some(skill.directory_path.clone())
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_project_skill_delete_trashes_through_project(cx: &mut gpui::TestAppContext) {
-        use fs::Fs as _;
-
-        let (settings_window, cx, project_fs, host_fs, worktree_id) =
-            init_project_skill_test(cx).await;
-        let skill = project_skill(worktree_id, "my-skill");
-
-        settings_window
-            .update(cx, |settings_window, cx| {
-                crate::pages::trash_skill(&skill, None, settings_window, cx)
-            })
-            .await;
-
-        assert!(!project_fs.is_dir(&skill.directory_path).await);
-        assert!(host_fs.is_dir(&skill.directory_path).await);
-        settings_window.read_with(cx, |settings_window, _| {
-            assert!(
-                settings_window
-                    .hidden_deleted_skills
-                    .contains(&crate::pages::DeletedSkill::new(&skill, None))
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_project_skill_share_link_skips_project_with_same_worktree_id(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        // Shares the project's worktree id but not its path, as a collab project can.
-        let (settings_window, cx, _project_fs, host_fs, worktree_id) =
-            init_project_skill_test(cx).await;
-        host_fs
-            .insert_tree(
-                "/elsewhere",
-                serde_json::json!({ ".agents": { "skills": { "my-skill": { "SKILL.md": "elsewhere copy" } } } }),
-            )
-            .await;
-        let mut skill = project_skill(worktree_id, "my-skill");
-        skill.directory_path = PathBuf::from("/elsewhere/.agents/skills/my-skill");
-        skill.skill_file_path = skill.directory_path.join("SKILL.md");
-
-        settings_window
-            .update(cx, |settings_window, cx| {
-                crate::pages::copy_skill_share_link(&skill, None, settings_window, cx)
-            })
-            .await;
-
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some(agent_skills::encode_skill_share_link("elsewhere copy"))
-        );
-    }
-
-    #[gpui::test]
-    async fn test_project_skill_delete_failure_shows_skill_again(cx: &mut gpui::TestAppContext) {
-        let (settings_window, cx, project_fs, _host_fs, worktree_id) =
-            init_project_skill_test(cx).await;
-        let skill = project_skill(worktree_id, "my-skill");
-        project_fs.set_remove_dir_error(&skill.directory_path, "permission denied".into());
-
-        settings_window
-            .update(cx, |settings_window, cx| {
-                crate::pages::trash_skill(&skill, None, settings_window, cx)
-            })
-            .await;
-
-        settings_window.read_with(cx, |settings_window, _| {
-            assert!(
-                !settings_window
-                    .hidden_deleted_skills
-                    .contains(&crate::pages::DeletedSkill::new(&skill, None))
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_project_skill_delete_keeps_already_deleted_skill_hidden(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
-            init_project_skill_test(cx).await;
-        let skill = project_skill(worktree_id, "deleted-outside-zed");
-
-        settings_window
-            .update(cx, |settings_window, cx| {
-                crate::pages::trash_skill(&skill, None, settings_window, cx)
-            })
-            .await;
-
-        settings_window.read_with(cx, |settings_window, _| {
-            assert!(
-                settings_window
-                    .hidden_deleted_skills
-                    .contains(&crate::pages::DeletedSkill::new(&skill, None))
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_global_skill_delete_uses_the_rows_machine(cx: &mut gpui::TestAppContext) {
-        use crate::pages::DeletedSkill;
-        use fs::Fs as _;
-
-        let (settings_window, cx, _project_fs, host_fs, worktree_id) =
-            init_project_skill_test(cx).await;
-        // This machine has a global skill at the same path as the remote's.
-        let mut skill = project_skill(worktree_id, "my-skill");
-        skill.source = agent_skills::SkillSource::Global;
-        // Stands in for the remote project the row was rendered for. It has no
-        // remote server, so deleting through it fails rather than reaching
-        // this machine.
-        let remote_project = settings_window
-            .read_with(cx, |settings_window, cx| settings_window.active_project(cx))
-            .expect("settings should have the original window's project");
-
-        let trash_task = settings_window.update(cx, |settings_window, cx| {
-            crate::pages::trash_skill(&skill, Some(remote_project.clone()), settings_window, cx)
-        });
-        settings_window.read_with(cx, |settings_window, _| {
-            assert!(
-                settings_window
-                    .hidden_deleted_skills
-                    .contains(&DeletedSkill::new(&skill, Some(remote_project.entity_id())))
-            );
-        });
-        trash_task.await;
-        assert!(
-            host_fs.is_dir(&skill.directory_path).await,
-            "a remote row's delete must not touch this machine's skill"
-        );
-        settings_window.read_with(cx, |settings_window, _| {
-            assert!(
-                settings_window.hidden_deleted_skills.is_empty(),
-                "a failed delete shows the skill again"
-            );
-        });
-
-        settings_window
-            .update(cx, |settings_window, cx| {
-                crate::pages::trash_skill(&skill, None, settings_window, cx)
-            })
-            .await;
-        assert!(!host_fs.is_dir(&skill.directory_path).await);
-    }
-
-    #[gpui::test]
-    async fn test_deleted_remote_global_skill_stays_hidden_only_on_its_machine(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use crate::pages::DeletedSkill;
-
-        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
-            init_project_skill_test(cx).await;
-        // The local and remote machines can have a skill at the same path.
-        let mut skill = project_skill(worktree_id, "same-path-skill");
-        skill.source = agent_skills::SkillSource::Global;
-        // Stands in for a remote project; only its identity matters here.
-        let project = settings_window
-            .read_with(cx, |settings_window, cx| settings_window.active_project(cx))
-            .expect("settings should have the original window's project");
-        let deleted_skill = DeletedSkill::new(&skill, Some(project.entity_id()));
-        settings_window.update(cx, |settings_window, _| {
-            settings_window
-                .hidden_deleted_skills
-                .insert(deleted_skill.clone());
-        });
-
-        // An index update can arrive before the remote finishes deleting the skill.
-        cx.update(|_window, cx| {
-            cx.set_global(SkillIndex {
-                global_skills: vec![skill.clone()],
-                remote_global_skills: [(project.entity_id(), vec![skill.clone()])]
-                    .into_iter()
-                    .collect(),
-                project_skills: Vec::new(),
-            });
-        });
-        cx.run_until_parked();
-        settings_window.read_with(cx, |settings_window, cx| {
-            assert!(
-                settings_window
-                    .hidden_deleted_skills
-                    .contains(&deleted_skill)
-            );
-            assert!(crate::pages::displayed_skills(settings_window, Some(&project), cx).is_empty());
-            assert_eq!(
-                crate::pages::displayed_skills(settings_window, None, cx).len(),
-                1,
-                "the local skill at the same path should stay visible"
-            );
-        });
-
-        // Once the remote no longer lists it, the local copy doesn't keep it hidden.
-        cx.update(|_window, cx| {
-            cx.set_global(SkillIndex {
-                global_skills: vec![skill.clone()],
-                remote_global_skills: Default::default(),
-                project_skills: Vec::new(),
-            });
-        });
-        cx.run_until_parked();
-        settings_window.read_with(cx, |settings_window, _| {
-            assert!(
-                !settings_window
-                    .hidden_deleted_skills
-                    .contains(&deleted_skill)
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_open_skill_creator_navigates_to_sub_page(cx: &mut gpui::TestAppContext) {
-        use project::Project;
-
-        cx.update(|cx| {
-            register_settings(cx);
-        });
-
-        let app_state = cx.update(|cx| {
-            let app_state = AppState::test(cx);
-            AppState::set_global(app_state.clone(), cx);
-            app_state
-        });
-
-        app_state
-            .fs
-            .as_fake()
-            .insert_tree("/project", serde_json::json!({ "main.rs": "fn main() {}" }))
-            .await;
-
-        let project = cx.update(|cx| {
-            Project::local(
-                app_state.client.clone(),
-                app_state.managed_resources.clone(),
-                app_state.user_store.clone(),
-                app_state.languages.clone(),
-                app_state.fs.clone(),
-                None,
-                project::LocalProjectFlags::default(),
-                cx,
-            )
-        });
-        project
-            .update(cx, |project, cx| {
-                project.find_or_create_worktree("/project", true, cx)
-            })
-            .await
-            .expect("Failed to create worktree");
-
-        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
-            let workspace = cx.new(|cx| {
-                Workspace::new(
-                    Default::default(),
-                    project.clone(),
-                    app_state.clone(),
-                    window,
-                    cx,
-                )
-            });
-            MultiWorkspace::new(workspace, window, cx)
-        });
-        let workspace_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
-
-        cx.run_until_parked();
-
-        let (settings_window, cx) = cx
-            .add_window_view(|window, cx| SettingsWindow::new(Some(workspace_handle), window, cx));
-
-        cx.run_until_parked();
-
-        settings_window.update_in(cx, |settings_window, window, cx| {
-            settings_window.navigate_to_skill_creator(
-                pages::SkillCreatorOpenMode::Form,
-                window,
-                cx,
-            );
-        });
-
-        cx.run_until_parked();
-
-        settings_window.read_with(cx, |settings_window, _| {
-            let titles: Vec<_> = settings_window
-                .sub_page_stack
-                .iter()
-                .map(|sub_page| sub_page.link.title.to_string())
-                .collect();
-            assert_eq!(
-                titles,
-                ["Skills", "Create Skill"],
-                "skill creator should be pushed on top of the skills page"
-            );
-            assert!(
-                settings_window.skill_creator_page().is_some(),
-                "skill creator page state should exist"
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_open_skill_creator_action_opens_settings_window_at_sub_page(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        use project::Project;
-
-        cx.update(|cx| {
-            register_settings(cx);
-            release_channel::init("0.0.0".parse().unwrap(), cx);
+            release_channel::init("0.0.0".parse().expect("valid test version"), cx);
             crate::init(cx);
-        });
-
-        let app_state = cx.update(|cx| {
             let app_state = AppState::test(cx);
             AppState::set_global(app_state.clone(), cx);
             app_state
         });
-
-        app_state
-            .fs
-            .as_fake()
-            .insert_tree("/project", serde_json::json!({ "main.rs": "fn main() {}" }))
-            .await;
-
-        let project = cx.update(|cx| {
-            Project::local(
-                app_state.client.clone(),
-                app_state.managed_resources.clone(),
-                app_state.user_store.clone(),
-                app_state.languages.clone(),
-                app_state.fs.clone(),
-                None,
-                project::LocalProjectFlags::default(),
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        workspace.update_in(cx, |_, window, cx| {
+            window.dispatch_action(
+                Box::new(OpenSettingsAt {
+                    path: "buffer_font_size".into(),
+                    target: Some(OpenSettingsAtTarget::User),
+                }),
                 cx,
-            )
+            );
         });
-        project
-            .update(cx, |project, cx| {
-                project.find_or_create_worktree("/project", true, cx)
-            })
-            .await
-            .expect("Failed to create worktree");
-
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
-            let workspace = cx.new(|cx| {
-                Workspace::new(
-                    Default::default(),
-                    project.clone(),
-                    app_state.clone(),
-                    window,
-                    cx,
-                )
-            });
-            MultiWorkspace::new(workspace, window, cx)
-        });
-
         cx.run_until_parked();
-
-        // Dispatch the action the way the command palette does: on the
-        // workspace window.
-        multi_workspace.update_in(cx, |_multi_workspace, window, cx| {
-            window.dispatch_action(Box::new(zed_actions::assistant::OpenSkillCreator), cx);
-        });
-
-        cx.run_until_parked();
-
-        let settings_window = cx
+        let settings = cx
             .update(|_, cx| {
                 cx.windows()
                     .into_iter()
                     .find_map(|window| window.downcast::<SettingsWindow>())
             })
-            .expect("dispatching agent::OpenSkillCreator should open the settings window");
-
-        settings_window
-            .read_with(cx, |settings_window, _| {
-                let titles: Vec<_> = settings_window
-                    .sub_page_stack
-                    .iter()
-                    .map(|sub_page| sub_page.link.title.to_string())
-                    .collect();
-                assert_eq!(
-                    titles,
-                    ["Skills", "Create Skill"],
-                    "skill creator should be pushed on top of the skills page"
-                );
-            })
-            .unwrap();
-    }
-
-    #[gpui::test]
-    fn test_llm_provider_authentication_and_settings_retry(cx: &mut gpui::TestAppContext) {
-        let url = "https://settings-provider.example/v1";
-        let credentials = Arc::new(FakeCredentialsProvider::default());
-        let release = credentials.defer_read(url);
-        let provider = cx.update(|cx| {
-            register_settings(cx);
-            let app_state = AppState::test(cx);
-            AppState::set_global(app_state.clone(), cx);
-            let settings = r#"{"language_models":{"openai_compatible":{
-                "settings-retry":{"api_url":"https://settings-provider.example/v1",
-                "available_models":[]}
-            }}}"#;
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_user_settings(settings, cx)
-                    .expect("provider settings");
-            });
-            let provider = Arc::new(OpenAiCompatibleLanguageModelProvider::new(
-                Arc::from("settings-retry"),
-                app_state.client.http_client(),
-                credentials.clone(),
-                cx,
-            ));
-            let env_var = EnvVar {
-                name: SharedString::from("TEST_SETTINGS_API_KEY"),
-                value: None,
-            };
-            let state = provider.observable_entity().expect("provider state");
-            state.update(cx, |state, _| {
-                state.api_key_state = ApiKeyState::new(SharedString::from(url), env_var);
-            });
-            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
-                registry.register_provider(provider.clone(), cx);
-                registry.authenticate_providers(cx);
-            });
-            provider
-        });
-        let (settings_window, cx) =
-            cx.add_window_view(|window, cx| SettingsWindow::new(None, window, cx));
-        cx.run_until_parked();
-        for release in [None, Some(release)] {
-            if let Some(release) = release {
-                release.send(()).expect("authentication remains live");
-                cx.run_until_parked();
-            }
-            cx.cx.update(|cx| {
-                LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
-                    registry.register_provider(provider.clone(), cx);
-                    registry.authenticate_providers(cx);
-                    registry.authenticate_providers(cx);
-                });
-            });
-            cx.run_until_parked();
-            credentials.assert_reads(&[url]);
-        }
-        cx.cx
-            .update(|cx| open_settings_editor(Some("llm_providers"), None, None, cx));
-        cx.run_until_parked();
-        credentials.assert_reads(&[url; 2]);
-        settings_window.update(cx, |_, cx| cx.notify());
-        cx.draw(
-            point(px(0.), px(0.)),
-            gpui::size(px(1000.), px(700.)),
-            |_, _| settings_window.clone().into_any_element(),
-        );
-        cx.run_until_parked();
-        credentials.assert_reads(&[url; 2]);
+            .expect("OpenSettingsAt opens the graphical settings window");
+        settings.read_with(cx, |view, cx| {
+            assert_eq!(view.search_bar.read(cx).text(cx), "#buffer_font_size");
+            assert!(view.visible_page_items().any(|(_, item)| matches!(item, SettingsPageItem::SettingItem(setting) if setting.field.json_path() == Some("buffer_font_size"))));
+        }).expect("settings window remains open");
     }
 
     fn settings_window_with_items(

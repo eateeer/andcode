@@ -268,7 +268,7 @@ pub struct ThreadsSidebarSettings {
 
 impl AgentSettings {
     pub fn enabled(&self, cx: &App) -> bool {
-        self.enabled && !DisableAiSettings::get_global(cx).disable_ai
+        cfg!(any(feature = "upstream-ai", test)) && self.enabled && !DisableAiSettings::get_global(cx).disable_ai
     }
 
     pub fn temperature_for_model(model: &LanguageModel, cx: &App) -> Option<f32> {

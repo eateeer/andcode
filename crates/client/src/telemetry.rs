@@ -412,7 +412,7 @@ impl Telemetry {
     ) {
         let mut state = self.state.lock();
 
-        if !state.settings.metrics {
+        if !cfg!(any(feature = "upstream-telemetry", test, feature = "test-support")) || !state.settings.metrics {
             return;
         }
 

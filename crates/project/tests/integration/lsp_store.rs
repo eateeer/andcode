@@ -29,6 +29,71 @@ use util::{path, rel_path::rel_path};
 use crate::init_test;
 
 #[gpui::test]
+async fn test_project_release_stops_language_servers_and_watchers(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": "fn main() {}"}))
+        .await;
+    let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+    let (registry, lsp_store, worktree) = project.read_with(cx, |project, cx| {
+        (
+            project.languages().clone(),
+            project.lsp_store(),
+            project.visible_worktrees(cx).next().unwrap(),
+        )
+    });
+    registry.add(rust_lang());
+    let mut servers = registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+    let opened = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/project/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let server = servers.next().await.unwrap();
+    let mut shutdown_requests =
+        server.set_request_handler::<lsp::request::Shutdown, _, _>(|_, _| async { Ok(()) });
+    cx.run_until_parked();
+    let worktree_id = worktree.read_with(cx, |tree, _| tree.id());
+    assert!(lsp_store.read_with(cx, |store, _| {
+        store.has_language_server_seed_for_worktree(worktree_id)
+    }));
+    assert!(
+        fs.watched_paths()
+            .contains(&PathBuf::from(path!("/project")))
+    );
+
+    drop(opened);
+    drop(project);
+    cx.run_until_parked();
+    assert!(shutdown_requests.next().await.is_some());
+    cx.run_until_parked();
+    assert!(
+        !fs.watched_paths()
+            .contains(&PathBuf::from(path!("/project")))
+    );
+    assert!(!lsp_store.read_with(cx, |store, _| {
+        store.has_language_server_seed_for_worktree(worktree_id)
+    }));
+
+    let language = registry.language_for_name("Rust").await.unwrap();
+    lsp_store.update(cx, |store, cx| {
+        store.warm_language_servers(
+            project::ProjectPath {
+                worktree_id,
+                path: rel_path("").into(),
+            },
+            &language,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!lsp_store.read_with(cx, |store, _| {
+        store.has_language_server_seed_for_worktree(worktree_id)
+    }));
+}
+
+#[gpui::test]
 async fn test_diagnostic_batches_skip_paths_without_worktrees(cx: &mut TestAppContext) {
     init_test(cx);
 

@@ -83,11 +83,7 @@ libc.workspace = true
 gpui = { workspace = true, features = ["windows-manifest"] }
 
 [dev-dependencies]
-acp_thread.workspace = true
-action_log.workspace = true
-agent = { workspace = true, features = ["test-support"] }
 agent-client-protocol.workspace = true
-agent_servers.workspace = true
 client = { workspace = true, features = ["test-support"] }
 clock = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }

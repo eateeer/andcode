@@ -2108,6 +2108,19 @@ impl Project {
     }
 
     fn release(&mut self, cx: &mut App) {
+        if self.is_local() {
+            self.lsp_store
+                .update(cx, |store, cx| store.shutdown_for_project_close(cx))
+                .detach();
+            let worktrees = self.worktrees(cx).collect::<Vec<_>>();
+            for worktree in worktrees {
+                worktree.update(cx, |worktree, _| {
+                    if let Some(local) = worktree.as_local_mut() {
+                        local.stop_background_scanners();
+                    }
+                });
+            }
+        }
         if let Some(client) = self.remote_client.take() {
             let shutdown = client.update(cx, |client, cx| {
                 client.shutdown_processes(

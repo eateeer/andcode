@@ -13,6 +13,7 @@ path = "src/client.rs"
 doctest = false
 
 [features]
+upstream-telemetry = []
 test-support = ["clock/test-support", "collections/test-support", "gpui/test-support", "rpc/test-support"]
 
 [dependencies]

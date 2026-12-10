@@ -398,6 +398,7 @@ pub struct LocalLspStore {
     >,
     restricted_worktrees_tasks: HashMap<WorktreeId, (Subscription, watch::Receiver<bool>)>,
     auto_start_language_servers: bool,
+    project_closed: bool,
     language_server_start_overrides: HashMap<LanguageServerName, bool>,
     language_server_restart_tasks: Vec<Task<()>>,
 
@@ -444,6 +445,9 @@ impl LocalLspStore {
         start_mode: LanguageServerStartMode,
         cx: &mut App,
     ) -> Option<LanguageServerId> {
+        if self.project_closed {
+            return None;
+        }
         let key = LanguageServerSeed {
             worktree_id: worktree_handle.read(cx).id(),
             name: disposition.server_name.clone(),
@@ -5417,6 +5421,7 @@ impl LspStore {
                 workspace_pull_diagnostics_result_ids: HashMap::default(),
                 restricted_worktrees_tasks: HashMap::default(),
                 auto_start_language_servers: true,
+                project_closed: false,
                 language_server_start_overrides: HashMap::default(),
                 language_server_restart_tasks: Vec::new(),
                 watched_manifest_filenames: ManifestProvidersStore::global(cx)
@@ -5829,7 +5834,14 @@ impl LspStore {
         language: &Arc<Language>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(local) = self.as_local_mut() {
+        if let Some(local) = self.as_local_mut()
+            && !local.project_closed
+            && local
+                .worktree_store
+                .read(cx)
+                .worktree_for_id(directory.worktree_id, cx)
+                .is_some()
+        {
             local.warm_sources.insert(
                 (directory.worktree_id, language.name()),
                 (directory.clone(), language.clone()),
@@ -13683,23 +13695,35 @@ impl LspStore {
         self.shutdown_all_language_servers(cx).detach();
     }
 
-    /// Finish writing local Android project models before the short application quit deadline.
-    pub fn shutdown_android_importers(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        let Some(local) = self.as_local() else {
+    pub fn shutdown_for_project_close(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(local) = self.as_local_mut() else {
             return Task::ready(());
         };
-        let ids: HashSet<_> = local
-            .language_server_ids
-            .iter()
-            .filter(|(seed, _)| matches!(seed.name.0.as_ref(), "jdtls" | "kotlin-lsp"))
-            .map(|(_, state)| state.id)
-            .collect();
-        let stops: Vec<_> = ids
-            .into_iter()
-            .map(|id| self.stop_local_language_server(id, cx))
-            .collect();
+        if local.project_closed {
+            return Task::ready(());
+        }
+        local.project_closed = true;
+        local.auto_start_language_servers = false;
+        local.language_server_start_overrides.clear();
+        local.warm_sources.clear();
+        local.restricted_worktrees_tasks.clear();
+        local.language_server_restart_tasks.clear();
+        local.language_server_watched_paths.clear();
+        local._background_diagnostics_worker = Task::ready(()).shared();
+        let server_ids = local.language_servers.keys().copied().collect();
+        local.lsp_tree.remove_nodes(&server_ids);
+        local.language_server_ids.clear();
+        let shutdowns = local
+            .language_servers
+            .drain()
+            .filter_map(|(_, state)| match state {
+                LanguageServerState::Running { server, .. } => server.shutdown(),
+                LanguageServerState::Starting { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        self.language_server_statuses.clear();
         cx.background_spawn(async move {
-            join_all(stops).await;
+            join_all(shutdowns).await;
         })
     }
 
@@ -14234,11 +14258,12 @@ impl LspStore {
         };
         // If the language server for this key doesn't match the server id, don't store the
         // server. Which will cause it to be dropped, killing the process
-        if local
-            .language_server_ids
-            .get(&key)
-            .map(|state| state.id != server_id)
-            .unwrap_or(false)
+        if !local.language_servers.contains_key(&server_id)
+            || local
+                .language_server_ids
+                .get(&key)
+                .map(|state| state.id != server_id)
+                .unwrap_or(false)
         {
             return;
         }
