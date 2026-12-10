@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Build a local Andcode.app without creating a distribution DMG."""
+
+import argparse
+import json
+from pathlib import Path
+import platform
+import plistlib
+import shutil
+import subprocess
+import tempfile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--skip-build", action="store_true", help="reuse the existing Debug binary")
+args = parser.parse_args()
+
+root = Path(__file__).resolve().parent.parent
+architecture = {"arm64": "aarch64", "x86_64": "x86_64"}.get(platform.machine())
+if platform.system() != "Darwin" or architecture is None:
+    raise SystemExit("This script requires macOS on Apple Silicon or Intel")
+
+metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=root))
+package = next(package for package in metadata["packages"] if package["name"] == "zed")
+config = package["metadata"]["bundle-dev"]
+resources = Path(package["manifest_path"]).parent / "resources"
+debug = Path(metadata["target_directory"]) / "debug"
+binary = debug / "zed"
+app = debug / "bundle" / "Andcode.app"
+contents = app / "Contents"
+
+if not args.skip_build:
+    subprocess.run(["cargo", "build", "--package", "zed", "--bin", "zed"], cwd=root, check=True)
+if not binary.is_file():
+    raise SystemExit(f"Debug binary not found: {binary}")
+
+subprocess.run([str(root / "script/prepare-android-languages"), str(contents / "Resources"), architecture], cwd=root, check=True)
+(contents / "MacOS").mkdir(parents=True, exist_ok=True)
+for icon in ("Andcode.icns", "Document.icns"):
+    shutil.copy2(resources / icon, contents / "Resources" / icon)
+
+info = {
+    "CFBundleDisplayName": "Andcode",
+    "CFBundleName": "Andcode",
+    "CFBundleExecutable": "zed",
+    "CFBundleIdentifier": config["identifier"],
+    "CFBundleIconFile": "Andcode.icns",
+    "CFBundleInfoDictionaryVersion": "6.0",
+    "CFBundlePackageType": "APPL",
+    "CFBundleShortVersionString": package["version"],
+    "CFBundleVersion": package["version"],
+    "LSApplicationCategoryType": "public.app-category.developer-tools",
+    "LSMinimumSystemVersion": config["osx_minimum_system_version"],
+    "NSHighResolutionCapable": True,
+}
+for fragment in sorted((resources / "info").glob("*.plist")):
+    info.update(plistlib.loads(b'<plist version="1.0"><dict>' + fragment.read_bytes() + b'</dict></plist>'))
+with (contents / "Info.plist").open("wb") as output:
+    plistlib.dump(info, output)
+
+# Replacing the executable avoids modifying a binary that may still be running.
+with tempfile.TemporaryDirectory(dir=contents / "MacOS") as temporary:
+    executable = Path(temporary) / "zed"
+    shutil.copy2(binary, executable)
+    executable.replace(contents / "MacOS" / "zed")
+subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
+print(app)

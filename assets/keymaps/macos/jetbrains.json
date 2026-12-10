@@ -8,6 +8,7 @@
     "bindings": {
       "ctrl-r": "android::Run",
       "ctrl-f2": "android::Stop",
+      "cmd-f9": "android::Build",
     },
   },
   {
@@ -252,5 +253,9 @@
       "ctrl-alt-h": "call_hierarchy::ToggleDirection",
       "cmd-k": null,
     },
+  },
+  {
+    "context": "android_workspace || (android_workspace > Pane) || (android_workspace > Editor) || (android_workspace > Dock)",
+    "bindings": { "cmd-9": "android::ToggleStudioGitLog" },
   },
 ]

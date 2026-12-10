@@ -19,7 +19,10 @@ use multi_buffer::{
 };
 use project::Project;
 use rope::Point;
-use settings::{DiffViewStyle, SeedQuerySetting, Settings, SettingsStore, update_settings_file};
+use settings::{
+    CurrentLineHighlight, DiffViewStyle, SeedQuerySetting, Settings, SettingsStore,
+    update_settings_file,
+};
 use text::{Bias, BufferId, OffsetRangeExt as _, Patch, ToPoint as _};
 
 use crate::{
@@ -27,7 +30,7 @@ use crate::{
     element::SplitSide,
     split_editor_view::{SplitEditorState, SplitEditorView},
 };
-use ui::{Toggleable as _, Tooltip, prelude::*, render_modifiers};
+use ui::{ContextMenu, PopoverMenu, Toggleable as _, Tooltip, prelude::*, render_modifiers};
 use workspace::{
     ActivatePaneLeft, ActivatePaneRight, Item, ToolbarItemLocation, Workspace,
     item::{ItemBufferKind, ItemEvent, SaveOptions, TabContentParams},
@@ -37,7 +40,10 @@ use workspace::{
 use crate::{
     Autoscroll, DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, EditorSettings,
     ToggleSoftWrap,
-    actions::{DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, ToggleBreakpoint},
+    actions::{
+        DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, GoToHunk, GoToPreviousHunk,
+        ToggleBreakpoint,
+    },
     display_map::Companion,
 };
 use zed_actions::{OpenSettingsAt, assistant::InlineAssist};
@@ -413,6 +419,123 @@ impl DiffStyleControls {
         Self { splittable_editor }
     }
 
+    fn render_compact(&self, cx: &App) -> impl IntoElement {
+        let editor = self.splittable_editor.read(cx);
+        let style = editor.diff_view_style();
+        let word_highlights = editor.word_diff_highlighting(cx);
+        let has_differences = editor
+            .rhs_multibuffer
+            .read(cx)
+            .snapshot(cx)
+            .has_diff_hunks();
+        let focus = editor.focus_handle(cx);
+        let previous_focus = focus.clone();
+        let style_editor = self.splittable_editor.clone();
+        let highlight_editor = self.splittable_editor.clone();
+        let style_label = |style: DiffViewStyle| match style {
+            DiffViewStyle::Split => "Split view",
+            DiffViewStyle::Unified => "Unified view",
+        };
+        let highlight_label = |enabled: bool| {
+            if enabled {
+                "Word highlights"
+            } else {
+                "Line highlights"
+            }
+        };
+        let dropdown = |id: &'static str, label: &'static str| {
+            Button::new(id, label)
+                .size(ButtonSize::Compact)
+                .label_size(LabelSize::Small)
+                .style(ButtonStyle::Outlined)
+                .end_icon(
+                    Icon::new(IconName::ChevronDown)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+        };
+        h_flex()
+            .gap_1()
+            .child(
+                IconButton::new("previous-difference", IconName::ArrowUp)
+                    .disabled(!has_differences)
+                    .size(ButtonSize::Compact)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Previous Difference"))
+                    .on_click(move |_, window, cx| {
+                        previous_focus.dispatch_action(&GoToPreviousHunk, window, cx)
+                    }),
+            )
+            .child(
+                IconButton::new("next-difference", IconName::ArrowDown)
+                    .disabled(!has_differences)
+                    .size(ButtonSize::Compact)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Next Difference"))
+                    .on_click(move |_, window, cx| focus.dispatch_action(&GoToHunk, window, cx)),
+            )
+            .child(ui::Divider::vertical())
+            .child(
+                PopoverMenu::new("diff-view-mode-menu")
+                    .menu(move |window, cx| {
+                        let editor = style_editor.clone();
+                        let selected = editor.read(cx).diff_view_style();
+                        Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                            for style in [DiffViewStyle::Split, DiffViewStyle::Unified] {
+                                let editor = editor.clone();
+                                menu = menu.toggleable_entry(
+                                    style_label(style),
+                                    selected == style,
+                                    IconPosition::Start,
+                                    None,
+                                    move |window, cx| {
+                                        Self::set_diff_view_style(&editor, style, window, cx)
+                                    },
+                                );
+                            }
+                            menu
+                        }))
+                    })
+                    .trigger_with_tooltip(
+                        dropdown("diff-view-mode", style_label(style)),
+                        Tooltip::text("Choose the diff layout"),
+                    ),
+            )
+            .child(
+                Label::new("Exact whitespace")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                PopoverMenu::new("diff-highlight-mode-menu")
+                    .menu(move |window, cx| {
+                        let editor = highlight_editor.clone();
+                        let selected = editor.read(cx).word_diff_highlighting(cx);
+                        Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                            for enabled in [true, false] {
+                                let editor = editor.clone();
+                                menu = menu.toggleable_entry(
+                                    highlight_label(enabled),
+                                    selected == enabled,
+                                    IconPosition::Start,
+                                    None,
+                                    move |_, cx| {
+                                        editor.update(cx, |editor, cx| {
+                                            editor.set_word_diff_highlighting(enabled, cx)
+                                        });
+                                    },
+                                );
+                            }
+                            menu
+                        }))
+                    })
+                    .trigger_with_tooltip(
+                        dropdown("diff-highlight-mode", highlight_label(word_highlights)),
+                        Tooltip::text("Choose how changes are highlighted"),
+                    ),
+            )
+    }
+
     fn set_diff_view_style(
         splittable_editor: &Entity<SplittableEditor>,
         diff_view_style: DiffViewStyle,
@@ -434,6 +557,9 @@ impl DiffStyleControls {
 impl RenderOnce for DiffStyleControls {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let editor = self.splittable_editor.read(cx);
+        if editor.compact_diff_toolbar {
+            return self.render_compact(cx).into_any_element();
+        }
         let diff_view_style = editor.diff_view_style();
         let is_split_set = diff_view_style == DiffViewStyle::Split;
         let is_split_pending = is_split_set && !editor.is_split();
@@ -516,6 +642,7 @@ impl RenderOnce for DiffStyleControls {
                         }
                     }),
             )
+            .into_any_element()
     }
 }
 
@@ -528,6 +655,7 @@ pub struct SplittableEditor {
     searched_side: Option<SplitSide>,
     /// The preferred diff style.
     diff_view_style: DiffViewStyle,
+    compact_diff_toolbar: bool,
     /// True when the current width is below the minimum threshold for split
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
@@ -560,6 +688,30 @@ impl SplittableEditor {
             lhs.editor.update(cx, &f);
         }
         self.rhs_editor.update(cx, &f);
+    }
+
+    pub fn set_compact_diff_toolbar(&mut self, compact: bool, cx: &mut Context<Self>) {
+        self.compact_diff_toolbar = compact;
+        self.rhs_editor.update(cx, |editor, cx| {
+            editor.compact_diff_view = compact;
+            cx.notify();
+        });
+    }
+
+    pub fn word_diff_highlighting(&self, cx: &App) -> bool {
+        self.rhs_editor.read(cx).show_word_diff_highlights
+    }
+
+    pub fn set_word_diff_highlighting(&self, enabled: bool, cx: &mut Context<Self>) {
+        self.update_editors(cx, |editor, cx| {
+            editor.show_word_diff_highlights = enabled;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub fn split_state(&self) -> &Entity<SplitEditorState> {
+        &self.split_state
     }
 
     pub fn diff_view_style(&self) -> DiffViewStyle {
@@ -611,6 +763,7 @@ impl SplittableEditor {
         let rhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(rhs_multibuffer.clone(), Some(project.clone()), window, cx);
+            editor.set_current_line_highlight(Some(CurrentLineHighlight::None));
             editor.set_expand_all_diff_hunks(cx);
             editor.disable_runnables();
             editor.disable_code_lens(cx);
@@ -685,6 +838,7 @@ impl SplittableEditor {
         let split_state = cx.new(|cx| SplitEditorState::new(cx));
         Self {
             diff_view_style: style,
+            compact_diff_toolbar: false,
             rhs_editor,
             rhs_multibuffer,
             lhs: None,
@@ -723,10 +877,15 @@ impl SplittableEditor {
 
         let splittable = cx.weak_entity();
         let enable_mouse_wheel_zoom = self.rhs_editor.read(cx).enable_mouse_wheel_zoom;
+        let word_diff_highlighting = self.word_diff_highlighting(cx);
+        let compact_diff_view = self.compact_diff_toolbar;
         let rhs_editor = self.rhs_editor.downgrade();
         let lhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
+            editor.set_current_line_highlight(Some(CurrentLineHighlight::None));
+            editor.show_word_diff_highlights = word_diff_highlighting;
+            editor.compact_diff_view = compact_diff_view;
             editor.set_number_deleted_lines(true, cx);
             editor.set_delegate_expand_excerpts(true);
             editor.set_diff_hunk_renderer(

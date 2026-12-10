@@ -7,7 +7,9 @@ Andcode is a Rust-based Android development environment built on [Zed](https://g
 
 ### Building Andcode on macOS
 
-Follow the [macOS build prerequisites](./docs/src/development/macos.md), then run `script/bundle-mac -d` to build the development app. Andcode keeps existing preferences in `~/.config/zedroid` and stores application data in `~/Library/Application Support/Andcode`.
+Follow the [macOS build prerequisites](./docs/src/development/macos.md), then run `script/bundle-mac-dev` for a local Debug app. It builds `target/debug/bundle/Andcode.app` with the bundled Java and Kotlin language servers. Use `script/bundle-mac-dev --skip-build` to package an existing Debug binary. Language server archives are cached in `target/android-language-downloads` (or `ZEDROID_LANGUAGE_CACHE`), so subsequent builds do not download them again.
+
+Use `script/bundle-mac -d` for the full development bundling workflow, or `script/bundle-mac` for a distribution build. Andcode keeps existing preferences in `~/.config/zedroid` and stores application data in `~/Library/Application Support/Andcode`.
 
 ### macOS releases
 

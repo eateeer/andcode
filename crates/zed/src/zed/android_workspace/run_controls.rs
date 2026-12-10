@@ -3,8 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::build::{BuildEvent, BuildKind, BuildResult};
 use anyhow::{Context as _, Result, bail, ensure};
-use gpui::{Entity, Task, WeakEntity};
+use futures::{AsyncBufReadExt, AsyncRead, Stream, StreamExt, io::BufReader, stream};
+use gpui::{AsyncApp, Entity, EventEmitter, Task, WeakEntity};
 use serde::Deserialize;
 use smol::process::Command;
 use ui::{ContextMenu, IconPosition, PopoverMenu, prelude::*};
@@ -134,22 +136,79 @@ fn gradle(root: &Path) -> Command {
     command
 }
 
-async fn variants(root: &Path) -> Result<Vec<Variant>> {
+fn output_lines(reader: impl AsyncRead + Unpin) -> impl Stream<Item = std::io::Result<String>> {
+    stream::try_unfold(BufReader::new(reader), |mut reader| async move {
+        let mut bytes = Vec::new();
+        if reader.read_until(b'\n', &mut bytes).await? == 0 {
+            return Ok(None);
+        }
+        let line = String::from_utf8_lossy(&bytes)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+        Ok(Some((line, reader)))
+    })
+}
+
+async fn gradle_output(
+    command: &mut Command,
+    operation: &str,
+    mut on_output: impl FnMut(Vec<String>) -> Result<()>,
+) -> Result<Vec<String>> {
+    use std::process::Stdio;
+    let mut child = command
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Could not start {operation}"))?;
+    let stdout = output_lines(child.stdout.take().context("Missing Gradle stdout")?);
+    let stderr = output_lines(child.stderr.take().context("Missing Gradle stderr")?);
+    let lines = stream::select(
+        stdout.map(|line| (true, line)),
+        stderr.map(|line| (false, line)),
+    )
+    .ready_chunks(128);
+    futures::pin_mut!(lines);
+    let mut variants = Vec::new();
+    while let Some(batch) = lines.next().await {
+        let mut output = Vec::with_capacity(batch.len());
+        for (stdout, line) in batch {
+            let line = line?;
+            if stdout && let Some(model) = line.strip_prefix("ZEDROID_VARIANT ") {
+                variants.push(model.to_owned());
+            } else {
+                output.push(line);
+            }
+        }
+        if !output.is_empty() {
+            on_output(output)?;
+        }
+    }
+    let status = child.status().await?;
+    ensure!(status.success(), "{operation} failed ({status})");
+    Ok(variants)
+}
+
+async fn variants(
+    root: &Path,
+    controls: &WeakEntity<RunControls>,
+    cx: &mut AsyncApp,
+) -> Result<Vec<Variant>> {
     let dir = tempfile::tempdir()?;
     let script = dir.path().join("zedroid-model.gradle");
     smol::fs::write(&script, include_str!("model.gradle")).await?;
-    let text = output(
+    let models = gradle_output(
         gradle(root)
-            .args(["--no-configuration-cache", "-q", "-I"])
+            .args(["--no-configuration-cache", "-I"])
             .arg(script)
             .arg("zedroidApplicationVariants"),
         "Gradle sync",
+        |output| controls.update(cx, |_, cx| cx.emit(BuildEvent::Output(output))),
     )
     .await?;
-    let mut variants = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("ZEDROID_VARIANT "))
-        .map(serde_json::from_str::<Variant>)
+    let mut variants = models
+        .iter()
+        .map(|model| serde_json::from_str::<Variant>(model))
         .collect::<Result<Vec<_>, _>>()?;
     variants.sort_by_key(|v| {
         (
@@ -275,6 +334,7 @@ async fn launch(target: &Target) -> Result<()> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToolbarAction {
+    Build,
     Sync,
     Run,
 }
@@ -327,6 +387,8 @@ pub(super) struct RunControls {
     refresh: Option<Task<()>>,
     pub(super) device_error: Option<String>,
 }
+
+impl EventEmitter<BuildEvent> for RunControls {}
 
 impl RunControls {
     pub(super) fn new(workspace: &Workspace, root: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -525,6 +587,18 @@ impl RunControls {
         self.start(ToolbarAction::Run, cx);
     }
 
+    pub(super) fn build(&mut self, cx: &mut Context<Self>) {
+        self.start(ToolbarAction::Build, cx);
+    }
+
+    pub(super) fn sync(&mut self, cx: &mut Context<Self>) {
+        self.start(ToolbarAction::Sync, cx);
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.operation.is_some()
+    }
+
     fn start(&mut self, action: ToolbarAction, cx: &mut Context<Self>) {
         if self.operation.is_some() {
             return;
@@ -537,12 +611,17 @@ impl RunControls {
             return;
         }
         let device = self.selected_device().cloned();
-        if action != ToolbarAction::Sync && device.is_none() {
+        if action == ToolbarAction::Run && device.is_none() {
             self.refresh_devices(cx);
             self.report("Select an online device in the device menu.".into(), cx);
             return;
         }
         let root = self.root.clone();
+        cx.emit(BuildEvent::Started(if action == ToolbarAction::Sync {
+            BuildKind::Sync
+        } else {
+            BuildKind::Build
+        }));
         let old = self.selected.clone();
         let sync = action == ToolbarAction::Sync || old.is_none();
         self.progress = Some(if sync {
@@ -554,7 +633,7 @@ impl RunControls {
         self.operation = Some(cx.spawn(async move |this, cx| {
             let result: Result<String> = async {
                 let variant = if sync {
-                    let variants = variants(&root).await?;
+                    let variants = variants(&root, &this, cx).await?;
                     this.update(cx, |this, cx| -> Result<_> {
                         // A user may choose another variant while Gradle enumerates the new model.
                         let selected = this
@@ -581,13 +660,18 @@ impl RunControls {
                 if action == ToolbarAction::Sync {
                     return Ok(format!("Gradle synced · {}", variant.label()));
                 }
-                let serial = device.context("Device disconnected")?.serial;
-                output(
+                gradle_output(
                     gradle(&root).arg(variant.assemble_task()?),
                     "Gradle assemble",
+                    |output| this.update(cx, |_, cx| cx.emit(BuildEvent::Output(output))),
                 )
                 .await?;
+                if action == ToolbarAction::Build {
+                    return Ok(format!("Built {}", variant.label()));
+                }
+                let serial = device.context("Device disconnected")?.serial;
                 this.update(cx, |this, cx| {
+                    cx.emit(BuildEvent::Finished(BuildResult::Succeeded));
                     this.progress = Some(Phase::Installing);
                     cx.notify();
                 })?;
@@ -608,6 +692,12 @@ impl RunControls {
     }
 
     fn finish(&mut self, result: Result<String>, cx: &mut Context<Self>) {
+        if matches!(self.progress, Some(Phase::Building | Phase::Syncing)) {
+            cx.emit(BuildEvent::Finished(match &result {
+                Ok(_) => BuildResult::Succeeded,
+                Err(error) => BuildResult::Failed(format!("{error:#}")),
+            }));
+        }
         self.operation = None;
         self.progress = None;
         match result {
@@ -635,6 +725,9 @@ impl RunControls {
         let target = match self.progress.take() {
             Some(Phase::Launching(target)) => target,
             Some(phase) => {
+                if matches!(phase, Phase::Building | Phase::Syncing) {
+                    cx.emit(BuildEvent::Finished(BuildResult::Cancelled));
+                }
                 self.outcome = (phase.cancelled_label().into(), Color::Muted);
                 cx.notify();
                 return;
@@ -955,6 +1048,42 @@ impl StatusItemView for RunStatusItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn build_output_streams_both_pipes_and_preserves_variant_records() -> Result<()> {
+        smol::block_on(async {
+            let mut output = Vec::new();
+            let models = gradle_output(
+                Command::new("sh").args([
+                    "-c",
+                    "echo progress; echo diagnostic >&2; echo 'ZEDROID_VARIANT {}'",
+                ]),
+                "Test Gradle",
+                |batch| {
+                    output.extend(batch);
+                    Ok(())
+                },
+            )
+            .await?;
+            output.sort();
+            assert_eq!(output, ["diagnostic", "progress"]);
+            assert_eq!(models, ["{}"]);
+            let mut output = Vec::new();
+            let failure = gradle_output(
+                Command::new("sh").args(["-c", "echo 'startup failed:' >&2; exit 1"]),
+                "Test Gradle",
+                |batch| {
+                    output.extend(batch);
+                    Ok(())
+                },
+            )
+            .await;
+            assert!(failure.is_err());
+            assert_eq!(output, ["startup failed:"]);
+            Ok(())
+        })
+    }
 
     /// Rerun belongs to the deployed application on its specific device.
     #[test]

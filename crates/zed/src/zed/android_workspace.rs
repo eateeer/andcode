@@ -1,3 +1,7 @@
+#[path = "android_workspace/build.rs"]
+mod build;
+use build::BuildPanel;
+
 #[path = "android_workspace/logcat.rs"]
 mod logcat;
 use logcat::LogcatPanel;
@@ -18,12 +22,15 @@ use std::{
 
 use collections::HashSet;
 use fs::Fs;
-use git_ui::{git_graph, git_panel::GitPanel};
+use git_ui::{
+    git_graph::studio_log::{StudioGitLog, ToggleStudioGitLog},
+    git_panel::GitPanel,
+};
 use gpui::{
     Action, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Task, WeakEntity,
     actions,
 };
-use project::git_store::GitStoreEvent;
+
 use project_panel::ProjectPanel;
 use terminal_view::terminal_panel::TerminalPanel;
 use ui::{Tooltip, prelude::*};
@@ -44,6 +51,10 @@ actions!(
         SearchEverywhere,
         /// Toggles the Android tool window layout for this workspace.
         ToggleWorkspaceLayout,
+        /// Assembles the selected Android build variant.
+        Build,
+        /// Opens or closes the Android Build tool window.
+        ToggleBuild,
         /// Opens or closes the device Logcat window.
         ToggleLogcat,
         /// Opens or closes the Device Explorer layout preview.
@@ -76,6 +87,10 @@ pub(super) fn init(
                 let controls = controls.clone();
                 move |_: &Run, _, cx| controls.update(cx, RunControls::run)
             })
+            .on_action({
+                let controls = controls.clone();
+                move |_: &Build, _, cx| controls.update(cx, RunControls::build)
+            })
             .on_action(move |_: &Stop, _, cx| controls.update(cx, RunControls::stop))
         })
     });
@@ -100,6 +115,12 @@ pub(super) fn init(
             manual.set(true);
             set_layout(workspace, root, window, cx);
         }
+    });
+    workspace.register_action(|workspace, _: &ToggleStudioGitLog, window, cx| {
+        toggle_panel::<StudioGitLog>(workspace, window, cx);
+    });
+    workspace.register_action(|workspace, _: &ToggleBuild, window, cx| {
+        toggle_panel::<BuildPanel>(workspace, window, cx);
     });
     workspace.register_action(|workspace, _: &ToggleLogcat, window, cx| {
         toggle_panel::<LogcatPanel>(workspace, window, cx);
@@ -256,6 +277,12 @@ fn set_layout(
         *current = layout;
         cx.notify();
     });
+    if let Some(panel) = workspace.panel::<StudioGitLog>(cx) {
+        workspace.remove_panel(&panel, window, cx);
+    }
+    if let Some(panel) = workspace.panel::<BuildPanel>(cx) {
+        workspace.remove_panel(&panel, window, cx);
+    }
     if let Some(panel) = workspace.panel::<LogcatPanel>(cx) {
         workspace.remove_panel(&panel, window, cx);
     }
@@ -288,8 +315,12 @@ fn set_layout(
                 .log_err();
         })
         .detach();
+        let build = cx.new(|cx| BuildPanel::new(window, controls.clone(), cx));
+        workspace.add_panel(build, window, cx);
         let logcat = cx.new(|cx| LogcatPanel::new(window, controls.clone(), cx));
         let explorer = cx.new(|cx| PreviewPanel::<ToggleDeviceExplorer>::new(window, controls, cx));
+        let git_log = cx.new(|cx| StudioGitLog::new(workspace, window, cx));
+        workspace.add_panel(git_log, window, cx);
         workspace.add_panel(logcat, window, cx);
         workspace.add_panel(explorer, window, cx);
     }
@@ -482,28 +513,6 @@ impl ToolRail {
         for dock in workspace.all_docks() {
             cx.observe(dock, |_, _, cx| cx.notify()).detach();
         }
-        if side == DockPosition::Left {
-            let git_store = workspace.project().read(cx).git_store().clone();
-            cx.subscribe(&git_store, |_, _, event, cx| {
-                if matches!(
-                    event,
-                    GitStoreEvent::ActiveRepositoryChanged(_)
-                        | GitStoreEvent::RepositoryAdded
-                        | GitStoreEvent::RepositoryRemoved(_)
-                ) {
-                    cx.notify();
-                }
-            })
-            .detach();
-            if let Some(entity) = workspace.weak_handle().upgrade() {
-                cx.subscribe(&entity, |_, _, event, cx| {
-                    if matches!(event, workspace::Event::ActiveItemChanged) {
-                        cx.notify();
-                    }
-                })
-                .detach();
-            }
-        }
         Self {
             workspace: workspace.weak_handle(),
             side,
@@ -564,13 +573,6 @@ impl Render for ToolRail {
         }
         let workspace = self.workspace.upgrade();
         let workspace = workspace.as_ref().map(|workspace| workspace.read(cx));
-        let has_repository = workspace
-            .is_some_and(|workspace| workspace.project().read(cx).active_repository(cx).is_some());
-        let graph_open = workspace.is_some_and(|workspace| {
-            workspace
-                .active_item_as::<git_graph::GitGraph>(cx)
-                .is_some()
-        });
         let has_terminal = workspace.is_some_and(|workspace| {
             workspace.project().read(cx).supports_terminal(cx)
                 && workspace.panel::<TerminalPanel>(cx).is_some()
@@ -583,15 +585,9 @@ impl Render for ToolRail {
                     .config_menu(self.controls.downgrade(), true, cx),
             )
             .child(div().flex_1())
+            .child(self.panel_button::<BuildPanel>("Build", IconName::ToolHammer, cx))
             .child(self.panel_button::<LogcatPanel>("Logcat", IconName::StudioLogcat, cx))
-            .child(
-                tool_button("Git", IconName::StudioGit, cx)
-                    .disabled(!has_repository)
-                    .toggle_state(graph_open)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(git_graph::Open), cx)
-                    }),
-            )
+            .child(self.panel_button::<StudioGitLog>("Git", IconName::StudioGit, cx))
             .child(
                 self.panel_button::<TerminalPanel>("Terminal", IconName::StudioTerminal, cx)
                     .disabled(!has_terminal),

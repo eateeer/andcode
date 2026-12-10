@@ -29,7 +29,7 @@ use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use multi_buffer::PathKey;
 use project::{
     Project, ProjectPath, WorktreeId,
-    git_store::{CommitDiff, CommitFile, Repository, UnshallowState},
+    git_store::{CommitDataState, CommitDiff, CommitFile, Repository, UnshallowState},
 };
 use settings::{DiffViewStyle, Settings};
 use std::{
@@ -89,6 +89,8 @@ pub struct CommitView {
     remote: Option<GitRemote>,
     is_shallow_boundary: bool,
     file_filter: Option<RepoPath>,
+    parent_revision: Option<SharedString>,
+    _parent_revision_task: Option<Task<()>>,
     reveal_file: Option<RepoPath>,
     _load_diff_task: Task<Result<()>>,
 }
@@ -319,8 +321,13 @@ impl CommitView {
         } = options;
         let language_registry = project.read(cx).languages().clone();
         let is_shallow_boundary = commit_diff.is_shallow_boundary;
+        let compact_file_diff = file_filter.is_some() && stash.is_none() && !is_shallow_boundary;
         let multibuffer = cx.new(|cx| {
-            let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
+            let mut multibuffer = if compact_file_diff {
+                MultiBuffer::without_headers(Capability::ReadOnly)
+            } else {
+                MultiBuffer::new(Capability::ReadOnly)
+            };
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer
         });
@@ -335,7 +342,7 @@ impl CommitView {
         });
 
         let editor = cx.new(|cx| {
-            let editor = SplittableEditor::new(
+            let mut editor = SplittableEditor::new(
                 EditorSettings::get_global(cx).diff_view_style,
                 multibuffer.clone(),
                 project.clone(),
@@ -343,6 +350,7 @@ impl CommitView {
                 window,
                 cx,
             );
+            editor.set_compact_diff_toolbar(compact_file_diff, cx);
             editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
 
             editor.rhs_editor().update(cx, |editor, cx| {
@@ -353,6 +361,11 @@ impl CommitView {
 
             editor
         });
+        if compact_file_diff {
+            let split_state = editor.read(cx).split_state().clone();
+            cx.observe(&split_state, |_, _, cx| cx.notify()).detach();
+            cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+        }
         let commit_sha = Arc::<str>::from(commit.sha.as_ref());
 
         let repository_clone = repository.clone();
@@ -449,6 +462,38 @@ impl CommitView {
             })
         });
 
+        let (parent_revision, parent_revision_task) = if compact_file_diff {
+            match commit.sha.parse::<git::Oid>().ok().map(|sha| {
+                repository.update(cx, |repository, cx| {
+                    repository.fetch_commit_data(sha, true, cx).clone()
+                })
+            }) {
+                Some(CommitDataState::Loaded(data)) => {
+                    (Some(Self::parent_revision_label(&data)), None)
+                }
+                Some(CommitDataState::Loading(Some(receiver))) => {
+                    let task = cx.spawn(async move |this, cx| {
+                        match receiver.await {
+                            Ok(data) => this
+                                .update(cx, |this, cx| {
+                                    this.parent_revision = Some(Self::parent_revision_label(&data));
+                                    cx.notify();
+                                })
+                                .log_err(),
+                            Err(error) => {
+                                log::debug!("Could not load parent revision: {error}");
+                                None
+                            }
+                        };
+                    });
+                    (None, Some(task))
+                }
+                _ => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
         Self {
             commit,
             editor,
@@ -463,6 +508,8 @@ impl CommitView {
             remote,
             is_shallow_boundary,
             file_filter,
+            parent_revision,
+            _parent_revision_task: parent_revision_task,
             reveal_file,
             _load_diff_task: load_diff_task,
         }
@@ -550,7 +597,10 @@ impl CommitView {
                 snapshot.file().unwrap().path().clone(),
             );
 
-            let ranges = if is_binary {
+            let show_full_file = commit_view
+                .upgrade()
+                .is_some_and(|view| view.read(cx).compact_file_diff());
+            let ranges = if is_binary || show_full_file {
                 vec![language::Point::zero()..snapshot.max_point()]
             } else {
                 let diff_snapshot = buffer_diff.read(cx).snapshot(cx);
@@ -849,6 +899,148 @@ impl CommitView {
             return;
         };
         self.open_file_at_head(&file, window, cx);
+    }
+
+    fn compact_file_diff(&self) -> bool {
+        self.file_filter.is_some() && self.stash.is_none() && !self.is_shallow_boundary
+    }
+
+    fn parent_revision_label(data: &git::repository::CommitData) -> SharedString {
+        data.parents
+            .first()
+            .map(|parent| parent.to_string().into())
+            .unwrap_or_else(|| "Empty tree".into())
+    }
+
+    fn render_file_diff_header(&self, path: &RepoPath, cx: &mut Context<Self>) -> impl IntoElement {
+        let path_label = path.display(PathStyle::local()).to_string();
+        let current_sha = self.commit.sha.clone();
+        let short_sha = current_sha
+            .get(..git::SHORT_SHA_LENGTH)
+            .unwrap_or(&current_sha)
+            .to_string();
+        let parent_revision = self
+            .parent_revision
+            .as_deref()
+            .unwrap_or("Previous revision");
+        let parent_label = if parent_revision.len() == current_sha.len() {
+            parent_revision
+                .get(..git::SHORT_SHA_LENGTH)
+                .unwrap_or(parent_revision)
+        } else {
+            parent_revision
+        };
+        let project_path = self
+            .repository
+            .read(cx)
+            .repo_path_to_project_path(path, cx)
+            .filter(|project_path| {
+                self.project
+                    .read(cx)
+                    .entry_for_path(project_path, cx)
+                    .is_some()
+            });
+        let workspace = self.workspace.clone();
+        let colors = cx.theme().colors();
+        let editor = self.editor.read(cx);
+        let is_split = editor.is_split();
+        let left_ratio = editor.split_state().read(cx).left_ratio();
+        let separator_width = if matches!(cx.theme().name.as_ref(), "Studio Light" | "Studio Dark")
+        {
+            32.0
+        } else {
+            1.0
+        };
+        let base_revision = h_flex()
+            .h(px(20.))
+            .min_w_0()
+            .gap_1()
+            .px_2()
+            .child(
+                Icon::new(IconName::FileLock)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(Label::new(parent_label.to_string()).size(LabelSize::Small))
+            .child(
+                Label::new(path_label)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .single_line()
+                    .truncate(),
+            );
+        let current_revision = h_flex()
+            .h(px(20.))
+            .min_w_0()
+            .gap_1()
+            .px_2()
+            .child(
+                Icon::new(IconName::FileLock)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            )
+            .child(
+                Button::new("diff-commit-sha", short_sha)
+                    .size(ButtonSize::Compact)
+                    .label_size(LabelSize::Small)
+                    .tooltip(Tooltip::text(format!("Copy Commit SHA: {current_sha}")))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(current_sha.to_string()))
+                    }),
+            )
+            .child(div().flex_1())
+            .when_some(project_path, |this, project_path| {
+                this.child(
+                    IconButton::new("open-diff-file", IconName::ArrowUpRight)
+                        .icon_size(IconSize::XSmall)
+                        .size(ButtonSize::Compact)
+                        .tooltip(Tooltip::text("Open File in Project"))
+                        .on_click(move |_, window, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace
+                                        .open_path_preview(
+                                            project_path.clone(),
+                                            None,
+                                            false,
+                                            false,
+                                            true,
+                                            window,
+                                            cx,
+                                        )
+                                        .detach_and_log_err(cx);
+                                })
+                                .log_err();
+                        }),
+                )
+            });
+        let header = if is_split {
+            h_flex()
+                .child(
+                    base_revision
+                        .flex_basis(gpui::DefiniteLength::Fraction(left_ratio))
+                        .flex_shrink_1(),
+                )
+                .child(div().w(px(separator_width)).flex_shrink_0())
+                .child(
+                    current_revision
+                        .flex_basis(gpui::DefiniteLength::Fraction(1.0 - left_ratio))
+                        .flex_shrink_1(),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .child(base_revision.w_full())
+                .child(current_revision.w_full())
+                .into_any_element()
+        };
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .bg(colors.toolbar_background)
+            .border_b_1()
+            .border_color(colors.border_variant)
+            .child(header)
     }
 
     fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1468,6 +1660,8 @@ impl Item for CommitView {
         };
         let project = self.project.clone();
         let diff_view_style = self.editor.read(cx).diff_view_style();
+        let word_diff_highlighting = self.editor.read(cx).word_diff_highlighting(cx);
+        let compact_file_diff = self.compact_file_diff();
         let multibuffer = self.multibuffer.clone();
         Task::ready(Some(cx.new(|cx| {
             let commit_view = cx.weak_entity();
@@ -1477,7 +1671,7 @@ impl Item for CommitView {
                 let workspace_entity = workspace_entity.clone();
                 let multibuffer = multibuffer.clone();
                 move |cx| {
-                    let editor = SplittableEditor::new(
+                    let mut editor = SplittableEditor::new(
                         diff_view_style,
                         multibuffer.clone(),
                         project.clone(),
@@ -1485,6 +1679,8 @@ impl Item for CommitView {
                         window,
                         cx,
                     );
+                    editor.set_compact_diff_toolbar(compact_file_diff, cx);
+                    editor.set_word_diff_highlighting(word_diff_highlighting, cx);
                     editor.set_diff_hunk_renderer(Some(Arc::new(HiddenDiffHunkRenderer)), cx);
                     editor.rhs_editor().update(cx, |editor, cx| {
                         editor.set_show_bookmarks(false, cx);
@@ -1498,6 +1694,11 @@ impl Item for CommitView {
                     editor
                 }
             });
+            if compact_file_diff {
+                let split_state = editor.read(cx).split_state().clone();
+                cx.observe(&split_state, |_, _, cx| cx.notify()).detach();
+                cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+            }
             let language_registry = project.read(cx).languages().clone();
             let message = cx.new(|cx| {
                 Markdown::new(
@@ -1521,6 +1722,8 @@ impl Item for CommitView {
                 remote: self.remote.clone(),
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
+                parent_revision: self.parent_revision.clone(),
+                _parent_revision_task: None,
                 reveal_file: self.reveal_file.clone(),
                 _load_diff_task: Task::ready(Ok(())),
             }
@@ -1537,7 +1740,14 @@ impl Render for CommitView {
             .on_action(cx.listener(Self::open_file_at_head_action))
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .child(self.render_header(window, cx))
+            .child(if self.compact_file_diff() {
+                self.file_filter
+                    .as_ref()
+                    .map(|path| self.render_file_diff_header(path, cx).into_any_element())
+                    .unwrap_or_else(|| div().into_any_element())
+            } else {
+                self.render_header(window, cx).into_any_element()
+            })
             .when(
                 !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
                 |this| this.child(div().flex_grow(1.).child(self.editor.clone())),
@@ -1588,21 +1798,32 @@ impl Render for CommitViewToolbar {
         });
 
         let sha_for_graph = commit_sha.to_string();
-
+        let compact_file_diff = commit_view_ref.compact_file_diff();
+        let difference_count = compact_file_diff.then(|| {
+            commit_view_ref
+                .multibuffer
+                .read(cx)
+                .snapshot(cx)
+                .diff_hunks()
+                .count()
+        });
         h_flex()
             .gap_1()
-            .when(additions > 0 || deletions > 0, |this| {
-                this.child(
-                    h_flex()
-                        .gap_2()
-                        .child(DiffStat::new(
-                            "toolbar-diff-stat",
-                            additions as usize,
-                            deletions as usize,
-                        ))
-                        .child(Divider::vertical()),
-                )
-            })
+            .when(
+                !compact_file_diff && (additions > 0 || deletions > 0),
+                |this| {
+                    this.child(
+                        h_flex()
+                            .gap_2()
+                            .child(DiffStat::new(
+                                "toolbar-diff-stat",
+                                additions as usize,
+                                deletions as usize,
+                            ))
+                            .child(Divider::vertical()),
+                    )
+                },
+            )
             .child(
                 IconButton::new("buffer-search", IconName::MagnifyingGlass)
                     .icon_size(IconSize::Small)
@@ -1620,7 +1841,20 @@ impl Render for CommitViewToolbar {
                         );
                     }),
             )
-            .when(!is_stash, |this| {
+            .when_some(difference_count, |this, count| {
+                this.child(Divider::vertical()).child(
+                    Label::new(format!(
+                        "{count} {}",
+                        if count == 1 {
+                            "difference"
+                        } else {
+                            "differences"
+                        }
+                    ))
+                    .size(LabelSize::Small),
+                )
+            })
+            .when(!is_stash && !compact_file_diff, |this| {
                 this.child(
                     IconButton::new("show-in-git-graph", IconName::GitGraph)
                         .icon_size(IconSize::Small)

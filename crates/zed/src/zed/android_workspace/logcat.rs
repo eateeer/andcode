@@ -238,7 +238,7 @@ impl Panel for LogcatPanel {
         Box::new(ToggleLogcat)
     }
     fn activation_priority(&self) -> u32 {
-        100
+        103
     }
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if active && self.tabs.is_empty() {

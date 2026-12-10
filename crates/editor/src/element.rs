@@ -2915,6 +2915,10 @@ impl EditorElement {
             return Arc::default();
         }
 
+        if gutter.snapshot.dual_diff_line_numbers {
+            return self.layout_unified_diff_line_numbers(gutter, active_rows, window, cx);
+        }
+
         let relative = self.editor.read(cx).relative_line_numbers(cx);
 
         let relative_line_numbers_enabled = relative.enabled();
@@ -3012,6 +3016,103 @@ impl EditorElement {
                 })
                 .segments
                 .push(segment);
+        }
+        Arc::new(line_numbers)
+    }
+
+    fn layout_unified_diff_line_numbers(
+        &self,
+        gutter: &Gutter<'_>,
+        active_rows: &BTreeMap<DisplayRow, LineHighlightSpec>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Arc<HashMap<MultiBufferRow, LineNumberLayout>> {
+        let snapshot = gutter.snapshot.buffer_snapshot();
+        let column_width = (gutter.dimensions.width
+            - gutter.dimensions.left_padding
+            - gutter.dimensions.right_padding
+            - px(6.))
+            / 2.;
+        let scroll_top = gutter.scroll_position.y * ScrollPixelOffset::from(gutter.line_height);
+        let mut line_numbers = HashMap::default();
+        for (index, row_info) in gutter.row_infos.iter().enumerate() {
+            let Some(row) = row_info.buffer_row else {
+                continue;
+            };
+            let numbers = match row_info.diff_status.map(|status| status.kind) {
+                Some(DiffHunkStatusKind::Deleted) => [Some(row), None],
+                Some(DiffHunkStatusKind::Added) => [None, Some(row)],
+                _ => {
+                    let old_row = row_info
+                        .buffer_id
+                        .and_then(|buffer_id| {
+                            let diff = snapshot.diff_for_buffer_id(buffer_id)?;
+                            let buffer = snapshot.buffer_for_id(buffer_id)?;
+                            Some(
+                                diff.buffer_point_to_base_text_point(
+                                    language::Point::new(row, 0),
+                                    &buffer.text,
+                                )
+                                .row,
+                            )
+                        })
+                        .unwrap_or(row);
+                    [Some(old_row), Some(row)]
+                }
+            };
+            let display_row = DisplayRow(gutter.range.start.0 + index as u32);
+            let multi_buffer_row = MultiBufferRow(
+                DisplayPoint::new(display_row, 0)
+                    .to_point(gutter.snapshot)
+                    .row,
+            );
+            let color = if active_rows.contains_key(&display_row) {
+                cx.theme().colors().editor_active_line_number
+            } else {
+                cx.theme().colors().editor_line_number
+            };
+            let layout = line_numbers
+                .entry(multi_buffer_row)
+                .or_insert_with(|| LineNumberLayout {
+                    segments: Default::default(),
+                });
+            for (column, number) in numbers.into_iter().enumerate() {
+                let Some(number) = number else {
+                    continue;
+                };
+                let shaped_line =
+                    self.shape_line_number((number + 1).to_string().into(), color, window);
+                let column_offset = if column == 0 {
+                    column_width + px(6.)
+                } else {
+                    Pixels::ZERO
+                };
+                let line_origin = gutter.hitbox.origin
+                    + point(
+                        gutter.hitbox.size.width
+                            - gutter.dimensions.right_padding
+                            - column_offset
+                            - shaped_line.width,
+                        index as f32 * gutter.line_height
+                            - Pixels::from(
+                                scroll_top % ScrollPixelOffset::from(gutter.line_height),
+                            ),
+                    );
+                #[cfg(not(test))]
+                let hitbox = Some(window.insert_hitbox(
+                    Bounds::new(line_origin, size(shaped_line.width, gutter.line_height)),
+                    HitboxBehavior::Normal,
+                ));
+                #[cfg(test)]
+                let hitbox = {
+                    let _origin = line_origin;
+                    None
+                };
+                layout.segments.push(LineNumberSegment {
+                    shaped_line,
+                    hitbox,
+                });
+            }
         }
         Arc::new(line_numbers)
     }
@@ -4812,6 +4913,7 @@ impl EditorElement {
         start_row: DisplayRow,
         snapshot: &EditorSnapshot,
         highlighted_ranges: &mut Vec<(Range<DisplayPoint>, Hsla)>,
+        unified_studio_diff: bool,
         cx: &mut App,
     ) {
         if display_hunks.is_empty() {
@@ -4860,6 +4962,9 @@ impl EditorElement {
 
                 let background_color = match diff_status.kind {
                     DiffHunkStatusKind::Added => colors.version_control_word_added,
+                    DiffHunkStatusKind::Deleted if unified_studio_diff => {
+                        colors.version_control_deleted.opacity(0.28)
+                    }
                     DiffHunkStatusKind::Deleted => colors.version_control_word_deleted,
                     DiffHunkStatusKind::Modified => {
                         debug_panic!("modified diff status for row info");
@@ -5524,7 +5629,7 @@ impl EditorElement {
                         display_row_range,
                         ..
                     } => hitbox.as_ref().map(|hunk_hitbox| {
-                        let color = match split_side {
+                        let color = match split_side.filter(|_| !self.uses_studio_diff_colors(cx)) {
                             Some(SplitSide::Left) => cx.theme().colors().version_control_deleted,
                             Some(SplitSide::Right) => cx.theme().colors().version_control_added,
                             None => match status.kind {
@@ -5586,7 +5691,11 @@ impl EditorElement {
                             hunk_bounds,
                             corner_radii,
                             flattened_unstaged_background_color,
-                            Edges::all(px(1.0)),
+                            if self.uses_studio_diff_colors(cx) {
+                                Edges::default()
+                            } else {
+                                Edges::all(px(1.0))
+                            },
                             flattened_background_color,
                             BorderStyle::Solid,
                         ));
@@ -7058,6 +7167,11 @@ impl EditorElement {
             &[run],
             None,
         )
+    }
+
+    fn uses_studio_diff_colors(&self, cx: &App) -> bool {
+        (self.split_side.is_some() || self.editor.read(cx).compact_diff_view)
+            && matches!(cx.theme().name.as_ref(), "Studio Light" | "Studio Dark")
     }
 
     fn diff_hunk_hollow(&self, status: DiffHunkStatus, cx: &mut App) -> bool {
@@ -9045,86 +9159,6 @@ impl Element for EditorElement {
                         })
                         .unwrap_or_default();
 
-                    struct DiffHunkHighlightColors {
-                        filled_background: Hsla,
-                        hollow_background: Hsla,
-                        hollow_border: Hsla,
-                    }
-
-                    let colors = cx.theme().colors();
-                    let added_diff_hunk_colors = DiffHunkHighlightColors {
-                        filled_background: colors.editor_diff_hunk_added_background,
-                        hollow_background: colors.editor_diff_hunk_added_hollow_background,
-                        hollow_border: colors.editor_diff_hunk_added_hollow_border,
-                    };
-                    let deleted_diff_hunk_colors = DiffHunkHighlightColors {
-                        filled_background: colors.editor_diff_hunk_deleted_background,
-                        hollow_background: colors.editor_diff_hunk_deleted_hollow_background,
-                        hollow_border: colors.editor_diff_hunk_deleted_hollow_border,
-                    };
-                    let drag_highlight_color = colors.editor_active_line_background;
-                    let drag_border_color = colors.border_focused;
-
-                    for (ix, row_info) in row_infos.iter().enumerate() {
-                        let Some(diff_status) = row_info.diff_status else {
-                            continue;
-                        };
-
-                        let diff_hunk_colors = match diff_status.kind {
-                            DiffHunkStatusKind::Added => &added_diff_hunk_colors,
-                            DiffHunkStatusKind::Deleted => &deleted_diff_hunk_colors,
-                            DiffHunkStatusKind::Modified => {
-                                debug_panic!("modified diff status for row info");
-                                continue;
-                            }
-                        };
-
-                        let hollow_highlight = LineHighlight {
-                            background: diff_hunk_colors.hollow_background.into(),
-                            border: Some(diff_hunk_colors.hollow_border),
-                            include_gutter: true,
-                            type_id: None,
-                        };
-
-                        let filled_highlight = LineHighlight {
-                            background: solid_background(diff_hunk_colors.filled_background),
-                            border: None,
-                            include_gutter: true,
-                            type_id: None,
-                        };
-
-                        let background = if self.diff_hunk_hollow(diff_status, cx) {
-                            hollow_highlight
-                        } else {
-                            filled_highlight
-                        };
-
-                        let base_display_point =
-                            DisplayPoint::new(start_row + DisplayRow(ix as u32), 0);
-
-                        highlighted_rows
-                            .entry(base_display_point.row())
-                            .or_insert(background);
-                    }
-
-                    // Add diff review drag selection highlight to text area
-                    if let Some(drag_state) = &self.editor.read(cx).diff_review_drag_state {
-                        let range = drag_state.row_range(&snapshot.display_snapshot);
-                        let start_row = range.start().0;
-                        let end_row = range.end().0;
-                        let drag_highlight = LineHighlight {
-                            background: solid_background(drag_highlight_color),
-                            border: Some(drag_border_color),
-                            include_gutter: true,
-                            type_id: None,
-                        };
-                        for row_num in start_row..=end_row {
-                            highlighted_rows
-                                .entry(DisplayRow(row_num))
-                                .or_insert(drag_highlight);
-                        }
-                    }
-
                     let highlighted_gutter_ranges =
                         self.editor.read(cx).gutter_highlights_in_range(
                             start_anchor..end_anchor,
@@ -9354,14 +9388,130 @@ impl Element for EditorElement {
                         cx,
                     );
 
-                    Self::layout_word_diff_highlights(
-                        &display_hunks,
-                        &row_infos,
-                        start_row,
-                        &snapshot,
-                        &mut highlighted_ranges,
-                        cx,
-                    );
+                    struct DiffHunkHighlightColors {
+                        filled_background: Hsla,
+                        hollow_background: Hsla,
+                        hollow_border: Hsla,
+                    }
+
+                    let colors = cx.theme().colors();
+                    let added_diff_hunk_colors = DiffHunkHighlightColors {
+                        filled_background: colors.editor_diff_hunk_added_background,
+                        hollow_background: colors.editor_diff_hunk_added_hollow_background,
+                        hollow_border: colors.editor_diff_hunk_added_hollow_border,
+                    };
+                    let deleted_diff_hunk_colors = DiffHunkHighlightColors {
+                        filled_background: colors.editor_diff_hunk_deleted_background,
+                        hollow_background: colors.editor_diff_hunk_deleted_hollow_background,
+                        hollow_border: colors.editor_diff_hunk_deleted_hollow_border,
+                    };
+                    let modified_color = colors.version_control_modified;
+                    let modified_diff_hunk_colors = DiffHunkHighlightColors {
+                        filled_background: modified_color.opacity(0.12),
+                        hollow_background: modified_color.opacity(0.06),
+                        hollow_border: modified_color.opacity(0.45),
+                    };
+                    let studio_diff = self.uses_studio_diff_colors(cx);
+                    let studio_split_diff = studio_diff && self.split_side.is_some();
+                    let solid_read_only_diff =
+                        studio_diff && self.editor.read(cx).compact_diff_view;
+                    let mut modified_ranges = display_hunks
+                        .iter()
+                        .filter_map(|(hunk, _)| match hunk {
+                            DisplayDiffHunk::Unfolded {
+                                status,
+                                display_row_range,
+                                ..
+                            } if status.is_modified() => Some(display_row_range),
+                            _ => None,
+                        })
+                        .peekable();
+                    let drag_highlight_color = colors.editor_active_line_background;
+                    let drag_border_color = colors.border_focused;
+
+                    for (ix, row_info) in row_infos.iter().enumerate() {
+                        let Some(diff_status) = row_info.diff_status else {
+                            continue;
+                        };
+
+                        let row = start_row + DisplayRow(ix as u32);
+                        let is_modified = if studio_split_diff {
+                            while modified_ranges.peek().is_some_and(|range| range.end <= row) {
+                                modified_ranges.next();
+                            }
+                            modified_ranges
+                                .peek()
+                                .is_some_and(|range| range.contains(&row))
+                        } else {
+                            false
+                        };
+                        let diff_hunk_colors = match diff_status.kind {
+                            DiffHunkStatusKind::Added | DiffHunkStatusKind::Deleted
+                                if is_modified =>
+                            {
+                                &modified_diff_hunk_colors
+                            }
+                            DiffHunkStatusKind::Added => &added_diff_hunk_colors,
+                            DiffHunkStatusKind::Deleted => &deleted_diff_hunk_colors,
+                            DiffHunkStatusKind::Modified => {
+                                debug_panic!("modified diff status for row info");
+                                continue;
+                            }
+                        };
+
+                        let hollow_highlight = LineHighlight {
+                            background: diff_hunk_colors.hollow_background.into(),
+                            border: (!studio_diff).then_some(diff_hunk_colors.hollow_border),
+                            include_gutter: true,
+                            type_id: None,
+                        };
+
+                        let filled_highlight = LineHighlight {
+                            background: solid_background(diff_hunk_colors.filled_background),
+                            border: None,
+                            include_gutter: true,
+                            type_id: None,
+                        };
+
+                        let background =
+                            if !solid_read_only_diff && self.diff_hunk_hollow(diff_status, cx) {
+                                hollow_highlight
+                            } else {
+                                filled_highlight
+                            };
+
+                        highlighted_rows.entry(row).or_insert(background);
+                    }
+
+                    // Add diff review drag selection highlight to text area
+                    if let Some(drag_state) = &self.editor.read(cx).diff_review_drag_state {
+                        let range = drag_state.row_range(&snapshot.display_snapshot);
+                        let start_row = range.start().0;
+                        let end_row = range.end().0;
+                        let drag_highlight = LineHighlight {
+                            background: solid_background(drag_highlight_color),
+                            border: Some(drag_border_color),
+                            include_gutter: true,
+                            type_id: None,
+                        };
+                        for row_num in start_row..=end_row {
+                            highlighted_rows
+                                .entry(DisplayRow(row_num))
+                                .or_insert(drag_highlight);
+                        }
+                    }
+
+                    if self.editor.read(cx).show_word_diff_highlights {
+                        Self::layout_word_diff_highlights(
+                            &display_hunks,
+                            &row_infos,
+                            start_row,
+                            &snapshot,
+                            &mut highlighted_ranges,
+                            studio_diff && self.split_side.is_none(),
+                            cx,
+                        );
+                    }
 
                     let bg_segments_per_row = Self::bg_segments_per_row(
                         start_row..end_row,

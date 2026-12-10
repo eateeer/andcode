@@ -5752,6 +5752,8 @@ mod tests {
             (editor, "ctrl-r", "android::Run"),
             (project, "ctrl-r", "android::Run"),
             (logcat, "ctrl-r", "android::Run"),
+            (editor, "cmd-f9", "android::Build"),
+            (logcat, "cmd-f9", "android::Build"),
             (editor, "ctrl-f2", "android::Stop"),
             (project, "ctrl-f2", "android::Stop"),
             ("Workspace > Pane > Editor", "ctrl-f2", "debugger::Stop"),

@@ -1,3 +1,4 @@
+pub mod studio_log;
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 use crate::{
     commit_context_menu::{
@@ -403,11 +404,18 @@ struct ChangedFileDirectoryEntry {
     path: RepoPath,
     name: SharedString,
     depth: usize,
+    file_count: usize,
     expanded: bool,
 }
 
 impl ChangedFileDirectoryEntry {
-    fn render(&self, ix: usize, git_graph: WeakEntity<GitGraph>, cx: &App) -> AnyElement {
+    fn render(
+        &self,
+        ix: usize,
+        studio: bool,
+        toggle: impl Fn(RepoPath, bool, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
         let path = self.path.clone();
         let expanded = self.expanded;
         let folder_icon = FileIcons::get_folder_icon(expanded, path.as_std_path(), cx)
@@ -429,26 +437,48 @@ impl ChangedFileDirectoryEntry {
             .spacing(ListItemSpacing::Sparse)
             .indent_level(self.depth)
             .indent_step_size(px(TREE_INDENT))
-            .start_slot(folder_icon)
+            .start_slot(
+                h_flex()
+                    .gap_1()
+                    .when(studio, |el| {
+                        el.child(
+                            Icon::new(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(IconSize::XSmall),
+                        )
+                    })
+                    .child(folder_icon),
+            )
             .child(
                 Label::new(self.name.clone())
                     .size(LabelSize::Small)
                     .color(Color::Muted)
                     .truncate(),
             )
+            .when(studio, |el| {
+                el.child(
+                    Label::new(format!(
+                        "{} {}",
+                        self.file_count,
+                        if self.file_count == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        }
+                    ))
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
+                )
+            })
             .tooltip({
                 let name = self.name.clone();
                 move |_, cx| Tooltip::with_meta("Toggle Folder", None, name.clone(), cx)
             })
             .on_click(move |_, _, cx| {
-                git_graph
-                    .update(cx, |git_graph, cx| {
-                        git_graph
-                            .changed_files_expanded_dirs
-                            .insert(path.clone(), !expanded);
-                        cx.notify();
-                    })
-                    .ok();
+                toggle(path.clone(), !expanded, cx);
             })
             .into_any_element()
     }
@@ -458,6 +488,7 @@ impl ChangedFileDirectoryEntry {
 struct ChangedFileTreeNode {
     name: SharedString,
     path: Option<RepoPath>,
+    file_count: usize,
     children: BTreeMap<SharedString, ChangedFileTreeNode>,
     files: Vec<ChangedFileEntry>,
 }
@@ -501,6 +532,7 @@ fn build_changed_file_tree_entries(
                         path: Some(dir_path),
                         ..Default::default()
                     });
+                current.file_count += 1;
             }
         }
     }
@@ -527,6 +559,7 @@ fn flatten_changed_file_tree(
             path,
             name,
             depth,
+            file_count: terminal.file_count,
             expanded,
         }));
 
@@ -1157,6 +1190,11 @@ pub fn init(cx: &mut App) {
                         move |_: &Open, window, cx| {
                             workspace
                                 .update(cx, |workspace, cx| {
+                                    if workspace.panel::<studio_log::StudioGitLog>(cx).is_some() {
+                                        workspace
+                                            .focus_panel::<studio_log::StudioGitLog>(window, cx);
+                                        return;
+                                    }
                                     let Some(repo) =
                                         workspace.project().read(cx).active_repository(cx)
                                     else {
@@ -3673,7 +3711,13 @@ impl GitGraph {
                                                 if is_tree_view {
                                                     match &tree_entries[ix] {
                                                         ChangedFileTreeEntry::Directory(entry) => {
-                                                            entry.render(ix, git_graph.clone(), cx)
+                                                            let graph = git_graph.clone();
+                                                            entry.render(ix, false, move |path, expanded, cx| {
+                                                                graph.update(cx, |graph, cx| {
+                                                                    graph.changed_files_expanded_dirs.insert(path, expanded);
+                                                                    cx.notify();
+                                                                }).log_err();
+                                                            }, cx)
                                                         }
                                                         ChangedFileTreeEntry::File(entry) => {
                                                             entry.entry.render(
@@ -3762,30 +3806,68 @@ impl GitGraph {
         let row_height = Self::row_height(window, cx);
         let visible_row_count = self.visible_row_count(window, cx);
         let table_state = self.table_interaction_state.read(cx);
-        let viewport_height = table_state
-            .scroll_handle
-            .0
-            .borrow()
-            .last_item_size
-            .map(|size| size.item.height)
-            .unwrap_or(window.viewport_size().height);
-        let loaded_commit_count = self.graph_data.commits.len();
+        let context_target = self
+            .context_menu
+            .as_ref()
+            .and_then(|menu| menu.target_entry_index);
+        self.graph_data.canvas(GraphViewport {
+            row_height,
+            visible_row_count,
+            scroll_y: -table_state.scroll_offset().y,
+            graph_content_width: self.graph_canvas_content_width(),
+            hovered_entry_idx: self.hovered_entry_idx,
+            selected_entry_idx: self.selected_entry_idx,
+            context_menu_target_index: context_target,
+            is_focused: self.focus_handle.is_focused(window)
+                || table_state.focus_handle.is_focused(window),
+            graph_canvas_bounds: self.graph_canvas_bounds.clone(),
+            studio_style: false,
+            paint_ref_connectors: self.is_refs_column_visible(),
+        })
+    }
+}
 
-        let content_height = row_height * loaded_commit_count;
-        let max_scroll = (content_height - viewport_height).max(px(0.));
-        let scroll_offset_y = (-table_state.scroll_offset().y).clamp(px(0.), max_scroll);
+struct GraphViewport {
+    row_height: Pixels,
+    visible_row_count: usize,
+    scroll_y: Pixels,
+    graph_content_width: Pixels,
+    hovered_entry_idx: Option<usize>,
+    selected_entry_idx: Option<usize>,
+    context_menu_target_index: Option<usize>,
+    is_focused: bool,
+    graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    studio_style: bool,
+    paint_ref_connectors: bool,
+}
 
+impl GraphData {
+    fn canvas(&self, viewport: GraphViewport) -> impl IntoElement + use<> {
+        let GraphViewport {
+            row_height,
+            visible_row_count,
+            scroll_y,
+            graph_content_width,
+            hovered_entry_idx,
+            selected_entry_idx,
+            context_menu_target_index,
+            is_focused,
+            graph_canvas_bounds,
+            studio_style,
+            paint_ref_connectors,
+        } = viewport;
+        let loaded_commit_count = self.commits.len();
+        let scroll_offset_y =
+            scroll_y.clamp(px(0.), row_height * loaded_commit_count.saturating_sub(1));
         let first_visible_row = (scroll_offset_y / row_height).floor() as usize;
         let vertical_scroll_offset = scroll_offset_y - (first_visible_row as f32 * row_height);
 
-        let graph_content_width = self.graph_canvas_content_width();
         let last_visible_row = first_visible_row + visible_row_count + 1;
 
         let viewport_range = first_visible_row.min(loaded_commit_count.saturating_sub(1))
             ..(last_visible_row).min(loaded_commit_count);
-        let rows = self.graph_data.commits[viewport_range.clone()].to_vec();
+        let rows = self.commits[viewport_range.clone()].to_vec();
         let commit_lines: Vec<_> = self
-            .graph_data
             .lines
             .iter()
             .filter(|line| {
@@ -3797,17 +3879,6 @@ impl GitGraph {
 
         let mut lines: BTreeMap<usize, Vec<_>> = BTreeMap::new();
 
-        let hovered_entry_idx = self.hovered_entry_idx;
-        let selected_entry_idx = self.selected_entry_idx;
-        let context_menu_target_index = self
-            .context_menu
-            .as_ref()
-            .and_then(|menu| menu.target_entry_index);
-        let is_focused =
-            self.focus_handle.is_focused(window) || table_state.focus_handle.is_focused(window);
-        let graph_canvas_bounds = self.graph_canvas_bounds.clone();
-        let paint_ref_connectors = self.is_refs_column_visible();
-
         gpui::canvas(
             move |_bounds, _window, _cx| {},
             move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
@@ -3815,11 +3886,21 @@ impl GitGraph {
 
                 window.paint_layer(|window| {
                     let theme = cx.theme();
-                    let accent_colors = theme.accents();
+                    let lane_color = |index: usize| -> Hsla {
+                        if studio_style {
+                            const COLORS: [u32; 6] =
+                                [0xb39355, 0x527da7, 0xb05087, 0x58956b, 0x9276b5, 0xc9764e];
+                            gpui::rgb(COLORS[index % COLORS.len()]).into()
+                        } else {
+                            theme.accents().color_for_index(index as u32)
+                        }
+                    };
                     let background = theme.colors().editor_background;
 
                     let hover_bg = theme.colors().element_hover.opacity(0.6);
-                    let selected_bg = if is_focused {
+                    let selected_bg = if studio_style {
+                        theme.colors().text.opacity(0.11)
+                    } else if is_focused {
                         theme.colors().element_selected
                     } else {
                         theme.colors().element_hover
@@ -3832,7 +3913,7 @@ impl GitGraph {
                         let is_context_menu_target =
                             context_menu_target_index == Some(absolute_row_idx);
 
-                        if is_hovered || is_selected || is_context_menu_target {
+                        if !studio_style && (is_hovered || is_selected || is_context_menu_target) {
                             let row_y = bounds.origin.y + visible_row_idx as f32 * row_height
                                 - vertical_scroll_offset;
                             let row_bounds = Bounds::new(
@@ -3856,7 +3937,7 @@ impl GitGraph {
                     // over the nodes' halos to meet their rings.
                     for (row_idx, row) in rows.into_iter().enumerate() {
                         let absolute_row_idx = first_visible_row + row_idx;
-                        let row_color = accent_colors.color_for_index(row.color_idx as u32);
+                        let row_color = lane_color(row.color_idx);
                         let row_y_center =
                             bounds.origin.y + row_idx as f32 * row_height + row_height / 2.0
                                 - vertical_scroll_offset;
@@ -3885,6 +3966,16 @@ impl GitGraph {
                             background
                         };
 
+                        if studio_style {
+                            fill_circle(
+                                commit_x,
+                                row_y_center,
+                                COMMIT_CIRCLE_RADIUS,
+                                row_color,
+                                window,
+                            );
+                            continue;
+                        }
                         draw_commit_circle(
                             commit_x,
                             row_y_center,
@@ -4045,7 +4136,7 @@ impl GitGraph {
                     }
 
                     for (color_idx, builders) in lines {
-                        let line_color = accent_colors.color_for_index(color_idx as u32);
+                        let line_color = lane_color(color_idx);
 
                         for builder in builders {
                             if let Ok(path) = builder.build() {
@@ -4060,7 +4151,9 @@ impl GitGraph {
         .min_w(graph_content_width)
         .h_full()
     }
+}
 
+impl GitGraph {
     /// Renders the branch/tag ref labels for the refs column, positioned at the
     /// row of the commit each ref points to. This mirrors the scroll math used
     /// by `render_graph_canvas` so the labels stay in sync as the graph scrolls.

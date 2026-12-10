@@ -1080,6 +1080,8 @@ pub struct Editor {
     /// selected (needed for vim visual mode)
     cursor_offset_on_selection: bool,
     current_line_highlight: Option<CurrentLineHighlight>,
+    show_word_diff_highlights: bool,
+    compact_diff_view: bool,
     /// Whether to collapse search match ranges to just their start position.
     /// When true, navigating to a match positions the cursor at the match
     /// without selecting the matched text.
@@ -1265,6 +1267,7 @@ pub struct EditorSnapshot {
     sticky_line_number_digits: usize,
     show_line_numbers: Option<bool>,
     number_deleted_lines: bool,
+    dual_diff_line_numbers: bool,
     show_git_diff_gutter: Option<bool>,
     show_code_actions: Option<bool>,
     show_runnables: Option<bool>,
@@ -2468,6 +2471,8 @@ impl Editor {
                 .unwrap_or_default(),
             cursor_offset_on_selection: false,
             current_line_highlight: None,
+            show_word_diff_highlights: true,
+            compact_diff_view: false,
             autoindent_mode: Some(AutoindentMode::EachLine),
             collapse_matches: false,
             workspace: None,
@@ -3161,6 +3166,9 @@ impl Editor {
                 .map_or(0, |hold| hold.min_line_number_digits),
             show_line_numbers: self.show_line_numbers,
             number_deleted_lines: self.number_deleted_lines,
+            dual_diff_line_numbers: self.compact_diff_view
+                && !self.number_deleted_lines
+                && display_snapshot.companion_snapshot().is_none(),
             show_git_diff_gutter: self.show_git_diff_gutter,
             semantic_tokens_enabled: self.semantic_token_state.enabled(),
             show_code_actions: self.show_code_actions,
@@ -12516,7 +12524,13 @@ impl EditorSnapshot {
     }
 
     pub fn max_line_number_width(&self, style: &EditorStyle, window: &mut Window) -> Pixels {
-        let digit_count = self.widest_line_number().ilog10() + 1;
+        let widest = if self.dual_diff_line_numbers {
+            self.widest_line_number()
+                .saturating_add(self.buffer_snapshot().total_changed_lines().1)
+        } else {
+            self.widest_line_number()
+        };
+        let digit_count = widest.max(1).ilog10() + 1;
         column_pixels(style, digit_count as usize, window)
     }
 
@@ -12553,6 +12567,12 @@ impl EditorSnapshot {
                     .max(min_width_for_number_on_gutter)
             } else {
                 0.0.into()
+            };
+
+            let line_gutter_width = if self.dual_diff_line_numbers && show_line_numbers {
+                line_gutter_width * 2. + px(6.)
+            } else {
+                line_gutter_width
             };
 
             let show_runnables = self.show_runnables.unwrap_or(gutter_settings.runnables);

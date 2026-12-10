@@ -240,6 +240,11 @@
     "bindings": {
       "shift-f10": "android::Run",
       "ctrl-f2": "android::Stop",
+      "ctrl-f9": "android::Build",
     },
+  },
+  {
+    "context": "android_workspace || (android_workspace > Pane) || (android_workspace > Editor) || (android_workspace > Dock)",
+    "bindings": { "alt-9": "android::ToggleStudioGitLog" },
   },
 ]

@@ -318,6 +318,34 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
             status.success(),
             "Could not create the preview Git repository"
         );
+        if std::env::args().any(|arg| arg == "--git-log") {
+            let source = project_path.join("app/src/main");
+            std::fs::create_dir_all(source.join("java/example/player"))?;
+            std::fs::create_dir_all(source.join("res/layout"))?;
+            std::fs::write(source.join("java/example/player/PlayerActivity.kt"), "class PlayerActivity")?;
+            std::fs::write(source.join("res/layout/activity_player.xml"), "<FrameLayout/>")?;
+            for args in [
+                vec!["add", "settings.gradle.kts"],
+                vec!["commit", "-qm", "Initialize Gradle project"],
+                vec!["tag", "v1.0"],
+                vec!["branch", "release"],
+                vec!["checkout", "-qb", "feature/player"],
+                vec!["add", "app/src/main/java"],
+                vec!["commit", "-qm", "Add player activity"],
+                vec!["checkout", "-q", "-"],
+                vec!["add", "build.gradle.kts"],
+                vec!["commit", "-qm", "Configure Android application"],
+                vec!["merge", "--no-ff", "-qm", "Merge player activity", "feature/player"],
+                vec!["add", "app/src/main/res"],
+                vec!["commit", "-qm", "Add playback controls"],
+                vec!["update-ref", "refs/remotes/origin/release", "refs/heads/release"],
+            ] {
+                let status = std::process::Command::new("git")
+                    .args(["-c", "user.name=Preview", "-c", "user.email=preview@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+                    .args(args).current_dir(&project_path).status()?;
+                anyhow::ensure!(status.success(), "Could not seed Git Log preview");
+            }
+        }
     } else {
         create_test_files(&project_path);
     }
@@ -855,6 +883,46 @@ fn android_layout_preview(
         draw_workspace(cx)?;
         cx.capture_screenshot(window_handle)?
             .save(output.join("android-search-icons.png"))?;
+    }
+    if std::env::args().any(|arg| arg == "--git-log") {
+        use git_ui::git_graph::studio_log::StudioGitLog;
+        cx.update(|cx| {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure("keymaps/macos/jetbrains.json", cx)?;
+            cx.bind_keys(bindings);
+            anyhow::Ok(())
+        })?;
+        cx.simulate_keystrokes(window_handle, "cmd-9");
+        for _ in 0..20 {
+            cx.advance_clock(Duration::from_millis(100));
+            draw_workspace(cx)?;
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        cx.update_window(window_handle, |_, _, cx| {
+            anyhow::ensure!(workspace.read(cx).bottom_dock().read(cx).visible_panel()
+                .is_some_and(|panel| panel.persistent_name() == StudioGitLog::persistent_name()),
+                "Git Log did not open in the bottom dock");
+            anyhow::Ok(())
+        })??;
+        for (theme_name, filename) in [("Studio Light", "android-git-log-light.png"), ("Studio Dark", "android-git-log-dark.png")] {
+            cx.update(|cx| {
+                let theme = theme::ThemeRegistry::global(cx).get(theme_name)?;
+                theme::GlobalTheme::update_theme(cx, theme);
+                cx.refresh_windows();
+                anyhow::Ok(())
+            })?;
+            draw_workspace(cx)?;
+            cx.capture_screenshot(window_handle)?.save(output.join(filename))?;
+        }
+        cx.simulate_keystrokes(window_handle, "down enter");
+        for _ in 0..40 {
+            draw_workspace(cx)?;
+            if workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<git_ui::commit_view::CommitView>(cx).is_some()) {
+                return Ok(());
+            }
+            cx.advance_clock(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        anyhow::bail!("Opening the selected commit from Git Log did not display its diff");
     }
     println!(
         "Android layout preview passed. Screenshots saved in {}",

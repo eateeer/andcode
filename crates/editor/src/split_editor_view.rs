@@ -1,11 +1,13 @@
-use std::cmp;
+use std::{cmp, ops::Range};
+
+use buffer_diff::DiffHunkStatusKind;
 
 use collections::{HashMap, HashSet};
 use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, Context, DragMoveEvent, Element,
     Entity, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Length,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, TextStyleRefinement, Window, div,
-    linear_color_stop, linear_gradient, point, px, size,
+    ParentElement, PathBuilder, Pixels, StatefulInteractiveElement, Styled, TextStyleRefinement,
+    Window, canvas, div, linear_color_stop, linear_gradient, point, px, size,
 };
 use multi_buffer::{Anchor, ExcerptBoundaryInfo};
 use smallvec::smallvec;
@@ -19,12 +21,14 @@ use crate::{
     DisplayRow, Editor, EditorSnapshot, EditorStyle, FILE_HEADER_HEIGHT,
     MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, RowExt, StickyHeaderExcerpt,
     display_map::Block,
-    element::{EditorElement, SplitSide, header_jump_data, render_buffer_header},
+    element::{EditorElement, PositionMap, SplitSide, header_jump_data, render_buffer_header},
+    git::DisplayDiffHunk,
     scroll::ScrollOffset,
     split::SplittableEditor,
 };
 
 const RESIZE_HANDLE_WIDTH: f32 = 8.0;
+const DIFF_CONNECTOR_WIDTH: f32 = 32.0;
 
 #[derive(Debug, Clone)]
 struct DraggedSplitHandle;
@@ -52,7 +56,7 @@ impl SplitEditorState {
         &mut self,
         drag_event: &DragMoveEvent<DraggedSplitHandle>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let drag_position = drag_event.event.position;
         let bounds = drag_event.bounds;
@@ -63,6 +67,7 @@ impl SplitEditorState {
 
         let new_ratio = (drag_position.x - bounds.left()) / bounds_width;
         self.visible_left_ratio = new_ratio.clamp(min_ratio, max_ratio);
+        cx.notify();
     }
 
     fn on_double_click(&mut self) {
@@ -91,34 +96,212 @@ impl SplitEditorView {
     }
 }
 
+fn paint_diff_connectors(
+    bounds: Bounds<Pixels>,
+    lhs: &Editor,
+    rhs: &Editor,
+    window: &mut Window,
+    cx: &App,
+) {
+    let (Some(lhs), Some(rhs)) = (&lhs.last_position_map, &rhs.last_position_map) else {
+        return;
+    };
+    let clip = Bounds::from_corners(
+        point(
+            bounds.left(),
+            lhs.text_hitbox.top().max(rhs.text_hitbox.top()),
+        ),
+        point(
+            bounds.right(),
+            lhs.text_hitbox.bottom().min(rhs.text_hitbox.bottom()),
+        ),
+    )
+    .intersect(&bounds);
+    if clip.size.height <= Pixels::ZERO || clip.size.width <= Pixels::ZERO {
+        return;
+    }
+
+    let hunk_key = |map: &PositionMap, hunk: &DisplayDiffHunk| {
+        let DisplayDiffHunk::Unfolded {
+            multi_buffer_range,
+            diff_base_byte_range,
+            display_row_range,
+            ..
+        } = hunk
+        else {
+            return None;
+        };
+        let buffer_id = multi_buffer_range.start.buffer_id()?;
+        let diff = map
+            .snapshot
+            .buffer_snapshot()
+            .diff_for_buffer_id(buffer_id)?;
+        Some((
+            diff.buffer_id(),
+            diff_base_byte_range.clone(),
+            display_row_range.start,
+        ))
+    };
+    let rhs_modified_hunks = rhs
+        .display_hunks
+        .iter()
+        .filter_map(|(hunk, _)| {
+            let DisplayDiffHunk::Unfolded {
+                status,
+                display_row_range,
+                ..
+            } = hunk
+            else {
+                return None;
+            };
+            if !status.is_modified() || display_row_range.is_empty() {
+                return None;
+            }
+            Some((hunk_key(rhs, hunk)?, display_row_range.clone()))
+        })
+        .collect::<HashMap<_, _>>();
+
+    let row_y = |map: &PositionMap, row: DisplayRow| {
+        map.gutter_hitbox.top() + map.line_height * (row.as_f64() - map.scroll_position.y) as f32
+    };
+    let colors = cx.theme().colors();
+    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+        let mut paint_connector =
+            |left: Range<DisplayRow>, right: Range<DisplayRow>, color: Hsla| {
+                let left_top = row_y(lhs, left.start);
+                let left_bottom = row_y(lhs, left.end);
+                let right_top = row_y(rhs, right.start);
+                let right_bottom = row_y(rhs, right.end);
+                if left_top.min(right_top) >= clip.bottom()
+                    || left_bottom.max(right_bottom) <= clip.top()
+                {
+                    return;
+                }
+                let left_x = bounds.left();
+                let right_x = bounds.right();
+                let middle_x = left_x + bounds.size.width / 2.;
+                let mut path = PathBuilder::fill();
+                path.move_to(point(left_x, left_top));
+                path.cubic_bezier_to(
+                    point(right_x, right_top),
+                    point(middle_x, left_top),
+                    point(middle_x, right_top),
+                );
+                path.line_to(point(right_x, right_bottom));
+                path.cubic_bezier_to(
+                    point(left_x, left_bottom),
+                    point(middle_x, right_bottom),
+                    point(middle_x, left_bottom),
+                );
+                path.close();
+                match path.build() {
+                    Ok(path) => window.paint_path(path, color),
+                    Err(error) => log::warn!("Failed to build diff connector: {error:?}"),
+                }
+            };
+        for (hunk, _) in &lhs.display_hunks {
+            let DisplayDiffHunk::Unfolded {
+                status,
+                display_row_range,
+                ..
+            } = hunk
+            else {
+                continue;
+            };
+            if display_row_range.is_empty() {
+                continue;
+            }
+            match status.kind {
+                DiffHunkStatusKind::Modified => {
+                    if let Some(right) =
+                        hunk_key(lhs, hunk).and_then(|key| rhs_modified_hunks.get(&key))
+                    {
+                        paint_connector(
+                            display_row_range.clone(),
+                            right.clone(),
+                            colors.version_control_modified.opacity(0.30),
+                        );
+                    }
+                }
+                DiffHunkStatusKind::Deleted => {
+                    let row = display_row_range.start;
+                    paint_connector(
+                        display_row_range.clone(),
+                        row..row,
+                        colors.version_control_deleted.opacity(0.32),
+                    );
+                }
+                DiffHunkStatusKind::Added => {}
+            }
+        }
+        for (hunk, _) in &rhs.display_hunks {
+            let DisplayDiffHunk::Unfolded {
+                status,
+                display_row_range,
+                ..
+            } = hunk
+            else {
+                continue;
+            };
+            if status.kind == DiffHunkStatusKind::Added && !display_row_range.is_empty() {
+                let row = display_row_range.start;
+                paint_connector(
+                    row..row,
+                    display_row_range.clone(),
+                    colors.version_control_added.opacity(0.32),
+                );
+            }
+        }
+    });
+}
+
 fn render_resize_handle(
     state: &Entity<SplitEditorState>,
     separator_color: Hsla,
+    connector_editors: Option<(Entity<Editor>, Entity<Editor>)>,
     _window: &mut Window,
     _cx: &mut App,
 ) -> AnyElement {
     let state_for_click = state.clone();
+    let separator_width = if connector_editors.is_some() {
+        DIFF_CONNECTOR_WIDTH
+    } else {
+        1.0
+    };
 
     div()
         .id("split-resize-container")
         .relative()
         .h_full()
         .flex_shrink_0()
-        .w(px(1.))
+        .w(px(separator_width))
         .bg(separator_color)
+        .when_some(connector_editors, |this, (lhs, rhs)| {
+            this.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        paint_diff_connectors(bounds, lhs.read(cx), rhs.read(cx), window, cx);
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+        })
         .child(
             div()
                 .id("split-resize-handle")
                 .absolute()
-                .left(px(-RESIZE_HANDLE_WIDTH / 2.0))
+                .left(px((separator_width - RESIZE_HANDLE_WIDTH) / 2.0))
                 .w(px(RESIZE_HANDLE_WIDTH))
                 .h_full()
                 .cursor_col_resize()
                 .block_mouse_except_scroll()
                 .on_click(move |event, _, cx| {
                     if event.click_count() >= 2 {
-                        state_for_click.update(cx, |state, _| {
+                        state_for_click.update(cx, |state, cx| {
                             state.on_double_click();
+                            cx.notify();
                         });
                     }
                     cx.stop_propagation();
@@ -149,9 +332,20 @@ impl RenderOnce for SplitEditorView {
         let left_ratio = self.split_state.read(cx).left_ratio();
         let right_ratio = self.split_state.read(cx).right_ratio();
 
-        let separator_color = cx.theme().colors().border_variant;
-
-        let resize_handle = render_resize_handle(&self.split_state, separator_color, window, cx);
+        let studio_split_diff = matches!(cx.theme().name.as_ref(), "Studio Light" | "Studio Dark");
+        let separator_color = if studio_split_diff {
+            cx.theme().colors().editor_background
+        } else {
+            cx.theme().colors().border_variant
+        };
+        let connector_editors = studio_split_diff.then(|| (lhs_editor.clone(), rhs_editor.clone()));
+        let resize_handle = render_resize_handle(
+            &self.split_state,
+            separator_color,
+            connector_editors,
+            window,
+            cx,
+        );
 
         let state_for_drag = self.split_state.downgrade();
 

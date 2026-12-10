@@ -111,13 +111,21 @@ impl Render for BufferSearchBar {
         let collapse_expand_button = if self.needs_expand_collapse_option(cx) {
             let query_editor_focus = self.query_editor.focus_handle(cx);
 
-            let is_collapsed = self
+            let active_editor = self
                 .active_searchable_item
                 .as_ref()
                 .and_then(|item| item.act_as_type(TypeId::of::<Editor>(), cx))
-                .and_then(|item| item.downcast::<Editor>().ok())
-                .map(|editor: Entity<Editor>| editor.read(cx).has_any_buffer_folded(cx))
-                .unwrap_or_default();
+                .and_then(|item| item.downcast::<Editor>().ok());
+            let has_file_headers = active_editor.as_ref().is_none_or(|editor| {
+                editor
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .show_headers()
+            });
+            let is_collapsed =
+                active_editor.is_some_and(|editor| editor.read(cx).has_any_buffer_folded(cx));
             let (icon, tooltip_label) = if is_collapsed {
                 (IconName::ChevronUpDown, "Expand All Files")
             } else {
@@ -144,9 +152,11 @@ impl Render for BufferSearchBar {
                 return h_flex()
                     .pl_0p5()
                     .gap_1()
-                    .child(collapse_expand_icon_button(
-                        "multibuffer-collapse-expand-empty",
-                    ))
+                    .when(has_file_headers, |this| {
+                        this.child(collapse_expand_icon_button(
+                            "multibuffer-collapse-expand-empty",
+                        ))
+                    })
                     .when(has_splittable_editor, |this| this.children(split_buttons))
                     .into_any_element();
             }
@@ -154,7 +164,9 @@ impl Render for BufferSearchBar {
             Some(
                 h_flex()
                     .gap_1()
-                    .child(collapse_expand_icon_button("multibuffer-collapse-expand"))
+                    .when(has_file_headers, |this| {
+                        this.child(collapse_expand_icon_button("multibuffer-collapse-expand"))
+                    })
                     .children(split_buttons)
                     .into_any_element(),
             )
