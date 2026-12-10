@@ -6302,9 +6302,22 @@ impl EditorElement {
                                 cx.theme().colors().scrollbar_thumb_background
                             }
                         };
+                        // Studio's slim thumb is centered inside the wider drag and marker area.
+                        let (paint_bounds, corners) =
+                            if matches!(cx.theme().name.as_ref(), "Studio Light" | "Studio Dark") {
+                                let size = thumb_bounds
+                                    .size
+                                    .apply_along(axis.invert(), |width| width.min(px(7.)));
+                                (
+                                    Bounds::centered_at(thumb_bounds.center(), size),
+                                    Corners::all(Pixels::MAX).clamp_radii_for_quad_size(size),
+                                )
+                            } else {
+                                (thumb_bounds, Corners::default())
+                            };
                         window.paint_quad(quad(
-                            thumb_bounds,
-                            Corners::default(),
+                            paint_bounds,
+                            corners,
                             scrollbar_thumb_color,
                             scrollbar_edges,
                             cx.theme().colors().scrollbar_thumb_border,

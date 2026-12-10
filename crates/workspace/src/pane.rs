@@ -2919,12 +2919,23 @@ impl Pane {
 
         let capability = item.capability(cx);
         let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
-        let inset = self
-            .workspace
-            .upgrade()
-            .is_some_and(|workspace| workspace.read(cx).tool_rail_layout.read(cx).is_some());
+        let workspace = self.workspace.upgrade();
+        let layout = workspace
+            .as_ref()
+            .and_then(|workspace| workspace.read(cx).tool_rail_layout.read(cx).as_ref());
+        let file_background = layout.and_then(|layout| {
+            let path = self
+                .project
+                .upgrade()?
+                .read(cx)
+                .absolute_path(&item.project_path(cx)?, cx)?;
+            layout
+                .is_excluded(&path)
+                .then(|| cx.theme().status().ignored_background)
+        });
         let tab = Tab::new(ix)
-            .inset(inset)
+            .inset(layout.is_some())
+            .file_background(file_background)
             .position(if is_first_item {
                 TabPosition::First
             } else if is_last_item {

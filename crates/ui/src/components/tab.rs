@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use gpui::{AnyElement, IntoElement, Stateful};
+use gpui::{AnyElement, Hsla, IntoElement, Stateful};
 use smallvec::SmallVec;
 
 use crate::prelude::*;
@@ -34,6 +34,8 @@ pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
     inset: bool,
+    /// A file scope can tint the inset tab even when it is inactive.
+    file_background: Option<Hsla>,
     position: TabPosition,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
@@ -50,6 +52,7 @@ impl Tab {
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
             inset: false,
+            file_background: None,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
             start_slot: None,
@@ -60,6 +63,12 @@ impl Tab {
 
     pub fn inset(mut self, inset: bool) -> Self {
         self.inset = inset;
+        self
+    }
+
+    /// Preserve the file scope color under the active tab outline.
+    pub fn file_background(mut self, background: Option<Hsla>) -> Self {
+        self.file_background = background;
         self
     }
 
@@ -186,9 +195,9 @@ impl RenderOnce for Tab {
                     .when(self.inset, |tab| {
                         tab.h(Tab::content_height(cx) - px(6.))
                             .rounded_sm()
-                            .bg(tab_bg)
+                            .bg(self.file_background.unwrap_or(tab_bg))
                             .when(self.selected, |tab| {
-                                tab.border_1().border_color(cx.theme().colors().border)
+                                tab.border_1().border_color(cx.theme().status().info_border)
                             })
                     })
                     .px(DynamicSpacing::Base04.px(cx))

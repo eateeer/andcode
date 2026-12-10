@@ -1691,23 +1691,68 @@ struct DispatchingKeystrokes {
     task: Option<Shared<Task<()>>>,
 }
 
+/// Studio associates a single project color index with separate light and dark swatches.
+#[derive(Clone, Copy)]
+pub struct StudioProjectAccent {
+    /// Toolbar swatch from the light Islands palette.
+    pub light: Hsla,
+    /// Toolbar swatch from the dark Islands palette.
+    pub dark: Hsla,
+}
+
 pub struct ToolRailLayout {
     pub left: AnyView,
     pub right: AnyView,
     pub title_bar: AnyView,
     pub initial_left_width: Pixels,
     pub module_directories: HashSet<PathBuf>,
+    /// Studio file colors apply to an excluded root and all its descendants.
+    pub excluded_directories: HashSet<PathBuf>,
+    /// Both swatches are kept so changing themes can recolor the title bar immediately.
+    pub project_accent: Option<StudioProjectAccent>,
     pub project_title: Option<(PathBuf, SharedString)>,
     pub panels: Vec<(&'static str, DockPosition)>,
 }
 
 impl ToolRailLayout {
+    /// Use lexical paths so an excluded symlink retains its own file color.
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        path.ancestors()
+            .any(|ancestor| self.excluded_directories.contains(ancestor))
+    }
+
     pub fn panel_position(&self, name: &str) -> Option<DockPosition> {
         self.panels
             .iter()
             .find(|(key, _)| *key == name)
             .map(|(_, position)| *position)
     }
+}
+
+/// GPUI clips children to rectangles. Paint just the four cutouts after the panel's contents.
+fn studio_panel_corners(background: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let radius = px(8.)
+                .min(bounds.size.width / 2.)
+                .min(bounds.size.height / 2.);
+            if radius <= px(0.) {
+                return;
+            }
+
+            // The inner edge of this outside border follows the desired panel contour.
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                window.paint_quad(
+                    gpui::outline(bounds.dilate(radius), background, Default::default())
+                        .border_widths(radius)
+                        .corner_radii(radius * 2.),
+                );
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// Collects everything project-related for a certain window opened.
@@ -9168,10 +9213,6 @@ impl Workspace {
 
         let mut container = div()
             .id(dock_element_id)
-            .when(
-                dock_is_open && self.tool_rail_layout.read(cx).is_some(),
-                |dock| dock.rounded_md(),
-            )
             .when(dock_is_open, |this| {
                 this.role(gpui::Role::Complementary)
                     .aria_label(dock_label)
@@ -9183,7 +9224,15 @@ impl Workspace {
             .overflow_hidden()
             .flex_none()
             .child(dock.clone())
-            .children(leader_border);
+            .children(leader_border)
+            .when(
+                dock_is_open && self.tool_rail_layout.read(cx).is_some(),
+                |dock| {
+                    dock.relative().child(studio_panel_corners(
+                        cx.theme().colors().title_bar_background,
+                    ))
+                },
+            );
 
         // Apply sizing only when the dock is open. When closed the dock is still
         // included in the element tree so its focus handle remains mounted — without
@@ -10418,9 +10467,12 @@ impl Render for Workspace {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .border_t_1()
-                            .border_b_1()
-                            .border_color(colors.border)
+                            .when(tool_rails.is_none(), |workspace| {
+                                workspace
+                                    .border_t_1()
+                                    .border_b_1()
+                                    .border_color(colors.border)
+                            })
                             .child({
                                 let this = cx.entity();
                                 canvas(
@@ -10532,9 +10584,6 @@ impl Render for Workspace {
                                                         .flex_col()
                                                         .flex_1()
                                                         .overflow_hidden()
-                                                        .when(tool_rails.is_some(), |pane| {
-                                                            pane.rounded_md()
-                                                        })
                                                         .child(
                                                             h_flex()
                                                                 .flex_1()
@@ -10555,7 +10604,14 @@ impl Render for Workspace {
                                                                         this.child(p.border_l_1())
                                                                     },
                                                                 ),
-                                                        ),
+                                                        )
+                                                        .when(tool_rails.is_some(), |pane| {
+                                                            pane.relative().child(
+                                                                studio_panel_corners(
+                                                                    colors.title_bar_background,
+                                                                ),
+                                                            )
+                                                        }),
                                                 )
                                                 .children(self.render_dock(
                                                     DockPosition::Right,
@@ -10786,6 +10842,11 @@ impl Render for Workspace {
                                     .border_color(colors.border)
                                     .bg(colors.background)
                                     .child(zoomed_element)
+                                    .when(tool_rails.is_some(), |panel| {
+                                        panel.child(studio_panel_corners(
+                                            colors.title_bar_background,
+                                        ))
+                                    })
                                     .inset_0()
                                     .shadow_lg();
 
@@ -12683,6 +12744,24 @@ pub async fn prepare_windows_to_quit(
     // Flush all pending workspace serialization before quitting so that
     // session_id/window_id are up-to-date in the database.
     flush_windows_serialization(workspace_windows, cx).await;
+
+    // Gradle importers need time to persist their models after all save prompts are accepted.
+    let mut shutdowns = Vec::new();
+    for window in workspace_windows {
+        window
+            .update(cx, |multi_workspace, _, cx| {
+                for workspace in multi_workspace.workspaces() {
+                    let project = workspace.read(cx).project().read(cx);
+                    if project.is_local() {
+                        shutdowns.push(project.lsp_store().update(cx, |store, cx| {
+                            store.shutdown_android_importers(cx)
+                        }));
+                    }
+                }
+            })
+            .log_err();
+    }
+    futures::future::join_all(shutdowns).await;
 
     true
 }

@@ -162,6 +162,8 @@ pub fn test_settings() -> &'static str {
             }),
             &mut value,
         );
+        // Exercise per-worktree trust decisions unless a test opts into automatic trust.
+        value["session"]["trust_all_worktrees"] = false.into();
         value.as_object_mut().unwrap().remove("languages");
         serde_json::to_string(&value).unwrap()
     });

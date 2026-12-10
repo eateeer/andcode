@@ -11,7 +11,9 @@ Follow the [macOS build prerequisites](./docs/src/development/macos.md), then ru
 
 ### macOS releases
 
-Pushing a `v*` tag in `eateeer/andcode` builds Apple Silicon and Intel DMGs and attaches both to a draft [GitHub release](https://github.com/eateeer/andcode/releases). Tags ending in `-pre` use the preview channel. The nightly workflow publishes a prerelease tagged `nightly-<commit SHA>` for each new revision it builds.
+Each branch push compiles the macOS application. The nightly workflow checks `main` at 10:00 and `dev` at 22:00 Beijing time (02:00 and 14:00 UTC). A manual run builds the selected ref. Each new revision gets an Apple Silicon DMG and an Intel DMG in a prerelease tagged `nightly-<commit SHA>`. Both branches share one version sequence (`0.0.1`, `0.0.2`, and so on). Skipped and failed builds do not advance the version.
+
+Pushing a `v*` tag in `eateeer/andcode` builds Apple Silicon and Intel DMGs and attaches both to a draft [GitHub release](https://github.com/eateeer/andcode/releases). Tags ending in `-pre` use the preview channel.
 
 ### Contributing
 

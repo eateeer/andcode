@@ -26,9 +26,11 @@ paths.workspace = true
 project.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 util.workspace = true
+walkdir.workspace = true
 ztracing.workspace = true
 
 [package.metadata.cargo-shear]

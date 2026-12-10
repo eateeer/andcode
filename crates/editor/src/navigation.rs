@@ -1370,17 +1370,27 @@ impl Editor {
             .buffer
             .read(cx)
             .text_anchor_for_position(position, cx)?;
-        let declaration = self.android_declaration_at(position, cx).is_some();
+        let declaration = self.android_declaration_at(position, cx);
+        let version = buffer.read(cx).version();
         let references = project.update(cx, |project, cx| project.references(&buffer, head, cx));
-        Some(cx.spawn(async move |_, cx| {
-            let mut locations = references.await?.unwrap_or_default();
-            if declaration {
+        Some(cx.spawn(async move |editor, cx| {
+            let Some(mut locations) = references.await? else {
+                return Ok(Vec::new());
+            };
+            if let Some(declaration) = declaration {
                 let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
                 let offset = head.to_offset(&snapshot);
+                let mut seen = HashSet::default();
                 locations.retain(|location| {
-                    location.buffer != buffer
-                        || !location.range.to_offset(&snapshot).contains(&offset)
+                    (location.buffer != buffer
+                        || !location.range.to_offset(&snapshot).contains(&offset))
+                        && seen.insert(location.clone())
                 });
+                if !snapshot.version().changed_since(&version) {
+                    editor.update(cx, |editor, cx| {
+                        editor.record_usage_count(declaration.range.start, locations.len(), cx);
+                    })?;
+                }
             }
             Ok(locations)
         }))
@@ -1424,10 +1434,10 @@ impl Editor {
             }
         }
 
-        let (buffer, head) = multi_buffer.text_anchor_for_position(head, cx)?;
+        let (buffer, _) = multi_buffer.text_anchor_for_position(head, cx)?;
         let workspace = self.workspace()?;
         let project = workspace.read(cx).project().clone();
-        let references = project.update(cx, |project, cx| project.references(&buffer, head, cx));
+        let references = self.find_all_references_locations(&project, cx)?;
         Some(cx.spawn_in(window, async move |editor, cx| {
             let _cleanup = cx.on_drop(&editor, move |editor, cx| {
                 let multi_buffer_snapshot = editor.buffer.read(cx).snapshot(cx);
@@ -1439,9 +1449,7 @@ impl Editor {
                 }
             });
 
-            let Some(locations) = references.await? else {
-                return anyhow::Ok(Navigated::No);
-            };
+            let locations = references.await?;
             let mut locations = cx.update(|_, cx| {
                 locations
                     .into_iter()

@@ -4473,6 +4473,27 @@ async fn test_warmed_language_server_is_reused_on_open(cx: &mut gpui::TestAppCon
     );
     cx.run_until_parked();
     assert!(servers.next().now_or_never().is_none());
+
+    // Changing the Android model must also reopen the editor document on the replacement server.
+    let name = server.server.name();
+    project.update(cx, |project, cx| {
+        let worktree_id = project.visible_worktrees(cx).next().unwrap().read(cx).id();
+        project.lsp_store().update(cx, |store, cx| {
+            store.refresh_worktree_language_server(worktree_id, &name, cx);
+        });
+    });
+    cx.run_until_parked();
+    let mut replacement = servers.next().await.unwrap();
+    assert_ne!(replacement.server.server_id(), server.server.server_id());
+    assert_eq!(
+        replacement
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await
+            .text_document
+            .uri
+            .as_str(),
+        uri!("file:///dir/main.js")
+    );
 }
 
 #[gpui::test]

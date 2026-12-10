@@ -63,6 +63,8 @@ pub enum KeybindingPosition {
 pub enum TintColor {
     #[default]
     Accent,
+    /// A toggled tool keeps its normal foreground against the theme selection fill.
+    Selected,
     Error,
     Warning,
     Success,
@@ -71,6 +73,12 @@ pub enum TintColor {
 impl TintColor {
     fn button_like_style(self, cx: &mut App) -> ButtonLikeStyles {
         match self {
+            TintColor::Selected => ButtonLikeStyles {
+                background: cx.theme().colors().ghost_element_selected,
+                border_color: transparent_black(),
+                label_color: cx.theme().colors().text,
+                icon_color: cx.theme().colors().icon,
+            },
             TintColor::Accent => ButtonLikeStyles {
                 background: cx.theme().status().info_background,
                 border_color: cx.theme().status().info_border,
@@ -103,6 +111,7 @@ impl From<TintColor> for Color {
     fn from(tint: TintColor) -> Self {
         match tint {
             TintColor::Accent => Color::Accent,
+            TintColor::Selected => Color::Default,
             TintColor::Error => Color::Error,
             TintColor::Warning => Color::Warning,
             TintColor::Success => Color::Success,

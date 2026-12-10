@@ -11,7 +11,7 @@ Zed opens a worktree each time you run `zed some/path`, drag a file or directory
 > Note: This is broader than a [Git worktree](./git.md#git-worktrees). A Git worktree is a linked checkout managed by Git; Zed's trust model applies to every opened file or folder root, including Git worktrees.
 
 Every worktree opened may contain a `.zed/settings.json` file with extra configuration options that may require installing and spawning language servers or MCP servers.
-To let users choose based on their own threat model and risk tolerance, all worktrees start in Restricted Mode. Restricted Mode prevents downloading and running related items from `.zed/settings.json`. Until a worktree is trusted, Zed does not run related untrusted actions and waits for user confirmation. This gives users a chance to review project settings, MCP servers, and language servers.
+AndCode trusts worktrees by default. If you turn off `session.trust_all_worktrees`, unrecognized worktrees start in Restricted Mode. Restricted Mode prevents downloading and running related items from `.zed/settings.json`. Until a worktree is trusted, Zed does not run related untrusted actions and waits for user confirmation. This gives users a chance to review project settings, MCP servers, and language servers.
 
 Zed still trusts tools it installs globally. Global MCP servers and global language servers such as Prettier and Copilot are installed and started as usual, independent of worktree trust.
 
@@ -37,11 +37,11 @@ Restricted Mode prevents:
 
 ## Configuring broad worktree trust
 
-By default, Zed does not trust new worktrees. Users must trust each new worktree individually. Though not recommended, users can trust all worktrees with this setting ([how to edit](./configuring-zed.md#settings-files)):
+To review unfamiliar projects before allowing their settings, language servers, and MCP servers to run, add the following to your [user settings](./configuring-zed.md#settings-files):
 
 ```json [settings]
 "session": {
-  "trust_all_worktrees": true
+  "trust_all_worktrees": false
 }
 ```
 
@@ -50,14 +50,14 @@ Auto-trusted worktrees are not persisted between restarts; only manually trusted
 ## Trust hierarchy
 
 These are mostly internal details and may change, but they help explain how multiple trust requests can be approved at once.
-Zed has multiple layers of trust, based on the requests, from the least to most trusted level:
+With automatic trust disabled, the following trust scopes apply:
 
 - "single file worktree"
 
 After opening an empty Zed window, you can open a single file. You can also open a file outside the current directory after opening a directory.
 A common example is {#action zed::OpenSettingsFile}, which may start a language server for that file and create a new single-file worktree.
 
-Spawning a language server presents a risk should the language server experience a supply-chain attack; therefore, Zed restricts that by default. Each single file worktree requires a separate trust grant, unless the directory containing it is trusted or all worktrees are trusted.
+A single-file worktree needs its own trust grant to start a language server unless its directory is already trusted.
 
 - "directory worktree"
 

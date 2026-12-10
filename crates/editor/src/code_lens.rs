@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use collections::{HashMap, HashSet};
 use futures::{StreamExt as _, stream::FuturesUnordered};
-use gpui::{Focusable, MouseButton, SharedString, Task, TaskExt, WeakEntity};
+use gpui::{Focusable, HighlightStyle, MouseButton, SharedString, Task, TaskExt, WeakEntity};
 use itertools::Itertools;
 use language::{BufferId, ClientCommand};
 use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
+use project::lsp_store::kotlin_usage_lens::SHOW_USAGES;
 use project::{CodeAction, TaskSourceKind, lsp_store::code_lens::CodeLensActions};
 use task::TaskContext;
 use text::ToOffset as _;
@@ -15,13 +16,36 @@ use ui::{Context, Window, div, prelude::*};
 use crate::{
     Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT, LspDataKind, SelectionEffects,
     actions::ToggleCodeLens,
-    display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId, RenderBlock},
+    display_map::{
+        BlockPlacement, BlockProperties, BlockStyle, CustomBlockId, HighlightKey, RenderBlock,
+    },
     hover_links::HoverLink,
     runnables::RunnableTaskStatus,
 };
 
 static EMPTY_LENS_FALLBACK_TITLE: SharedString = SharedString::new_static("0 references");
 const CODE_LENS_SEPARATOR: &str = " | ";
+
+/// Reads the reference locations shared by Java and Kotlin usage lenses.
+fn usage_locations(action: &CodeAction) -> Option<&[serde_json::Value]> {
+    let command = action.lsp_action.command()?;
+    if !matches!(
+        command.command.as_str(),
+        "java.show.references" | SHOW_USAGES
+    ) {
+        return None;
+    }
+    Some(command.arguments.as_ref()?.get(2)?.as_array()?.as_slice())
+}
+
+/// Uses the same count for the lens label and the declaration's unused state.
+fn usage_title(count: usize) -> SharedString {
+    match count {
+        0 => "no usages".into(),
+        1 => "1 usage".into(),
+        _ => format!("{count} usages").into(),
+    }
+}
 
 #[derive(Clone, Debug)]
 struct CodeLensLine {
@@ -51,6 +75,8 @@ pub(super) struct CodeLensBlock {
 pub(super) struct CodeLensState {
     pub(super) blocks: HashMap<BufferId, Vec<CodeLensBlock>>,
     actions: HashMap<BufferId, CodeLensActions>,
+    /// Explicit reference lookups take precedence over older server-provided counts.
+    usage_counts: HashMap<text::Anchor, usize>,
     resolve_task: Task<()>,
 }
 
@@ -59,6 +85,7 @@ impl Default for CodeLensState {
         Self {
             blocks: HashMap::default(),
             actions: HashMap::default(),
+            usage_counts: HashMap::default(),
             resolve_task: Task::ready(()),
         }
     }
@@ -89,7 +116,9 @@ pub(super) fn try_handle_client_command(
                 .client_command(&command.command, arguments, path_style)
         })
         .or_else(|| match command.command.as_str() {
-            "editor.action.showReferences"
+            SHOW_USAGES
+            | "java.show.references"
+            | "editor.action.showReferences"
             | "editor.action.goToLocations"
             | "editor.action.peekLocations" => Some(ClientCommand::ShowLocations),
             _ => None,
@@ -200,7 +229,7 @@ fn try_show_references(
         return false;
     };
     if locations.is_empty() {
-        return false;
+        return usage_locations(action).is_some();
     }
 
     let server_id = action.server_id;
@@ -233,6 +262,12 @@ impl Editor {
         let buffers_to_query = self.lsp_data_buffers(for_buffer, cx);
         if buffers_to_query.is_empty() {
             return;
+        }
+        if let Some(state) = self.code_lens.as_mut() {
+            // A lookup completed after this refresh starts belongs to the new buffer state.
+            state.usage_counts.retain(|anchor, _| {
+                for_buffer.is_some_and(|buffer_id| anchor.buffer_id != buffer_id)
+            });
         }
         self.spawn_lsp_data_tasks(
             LspDataKind::CodeLens,
@@ -296,16 +331,65 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let mut all_lenses = Vec::new();
+        let mut unused_names = Vec::new();
+        let android_buffer = snapshot.as_singleton().filter(|buffer| {
+            buffer.remote_id() == buffer_id
+                && buffer
+                    .language()
+                    .is_some_and(|language| matches!(language.name().as_ref(), "Kotlin" | "Java"))
+        });
         for (_, action) in actions.iter().sorted_by_key(|(id, _)| **id) {
             let Some(position) = snapshot.anchor_in_excerpt(action.range.start) else {
                 continue;
             };
             if let project::LspAction::CodeLens(lens) = &action.lsp_action {
-                let title = lens
-                    .command
-                    .as_ref()
-                    .filter(|cmd| !cmd.title.is_empty())
-                    .map(|cmd| SharedString::from(&cmd.title));
+                if android_buffer.is_some()
+                    && action.resolved
+                    && lens
+                        .command
+                        .as_ref()
+                        .is_none_or(|command| command.title.is_empty())
+                {
+                    continue;
+                }
+                let usage_count = usage_locations(action).map(|locations| locations.len());
+                if usage_count.is_some()
+                    && let Some(buffer) = android_buffer
+                    && self.code_lens.as_ref().is_some_and(|state| {
+                        state
+                            .usage_counts
+                            .contains_key(&buffer.anchor_after(action.range.start))
+                    })
+                {
+                    continue;
+                }
+                if usage_count == Some(0)
+                    && let Some(buffer) = android_buffer
+                    && (lens
+                        .command
+                        .as_ref()
+                        .is_some_and(|cmd| cmd.command == SHOW_USAGES)
+                        || buffer
+                            .syntax_ancestor(action.range.clone())
+                            .is_some_and(|node| {
+                                matches!(
+                                    node.kind(),
+                                    "method_declaration"
+                                        | "variable_declarator"
+                                        | "field_declaration"
+                                        | "constant_declaration"
+                                )
+                            }))
+                    && let Some(end) = snapshot.anchor_in_excerpt(action.range.end)
+                {
+                    unused_names.push(position..end);
+                }
+                let title = usage_count.map(usage_title).or_else(|| {
+                    lens.command
+                        .as_ref()
+                        .filter(|command| !command.title.is_empty())
+                        .map(|command| SharedString::from(&command.title))
+                });
                 all_lenses.push((
                     position,
                     CodeLensItem {
@@ -316,12 +400,7 @@ impl Editor {
             }
         }
 
-        if let Some(buffer) = snapshot.as_singleton()
-            && buffer.remote_id() == buffer_id
-            && buffer
-                .language()
-                .is_some_and(|language| matches!(language.name().as_ref(), "Kotlin" | "Java"))
-        {
+        if let Some(buffer) = android_buffer {
             // Query references on click. Asking the server for every method's count while
             // opening a file would compete with the initial Gradle import.
             let server_rows: HashSet<_> = all_lenses
@@ -330,51 +409,85 @@ impl Editor {
                 .collect();
             for item in buffer.outline_items_containing(0..buffer.len(), false, None) {
                 let name = item.selection_range;
-                if !buffer.syntax_ancestor(name.clone()).is_some_and(|node| {
-                    matches!(
-                        node.kind(),
-                        "class_declaration"
-                            | "object_declaration"
-                            | "function_declaration"
-                            | "method_declaration"
-                            | "constructor_declaration"
-                            | "interface_declaration"
-                            | "enum_declaration"
-                            | "record_declaration"
-                    ) || match node.kind() {
-                        "variable_declarator" => node
-                            .parent()
-                            .is_some_and(|parent| parent.kind() == "field_declaration"),
-                        "variable_declaration" | "property_declaration" => {
-                            let property = if node.kind() == "property_declaration" {
-                                Some(node)
-                            } else {
-                                node.parent()
-                                    .filter(|parent| parent.kind() == "property_declaration")
-                            };
-                            property
-                                .and_then(|property| property.parent())
-                                .is_some_and(|parent| {
-                                    matches!(parent.kind(), "class_body" | "source_file")
-                                })
-                        }
-                        _ => false,
-                    }
-                }) {
+                let Some(node) = buffer.syntax_ancestor(name.clone()) else {
                     continue;
-                }
+                };
+                let is_member = match node.kind() {
+                    "method_declaration"
+                    | "function_declaration"
+                    | "field_declaration"
+                    | "constant_declaration" => true,
+                    "variable_declarator"
+                        if node.parent().is_some_and(|parent| {
+                            matches!(parent.kind(), "field_declaration" | "constant_declaration")
+                        }) =>
+                    {
+                        true
+                    }
+                    "property_declaration" | "variable_declaration" => {
+                        let property = if node.kind() == "property_declaration" {
+                            Some(node)
+                        } else {
+                            node.parent()
+                                .filter(|parent| parent.kind() == "property_declaration")
+                        };
+                        if !property
+                            .and_then(|property| property.parent())
+                            .is_some_and(|parent| {
+                                matches!(parent.kind(), "class_body" | "source_file")
+                            })
+                        {
+                            continue;
+                        }
+                        true
+                    }
+                    "class_declaration"
+                    | "object_declaration"
+                    | "constructor_declaration"
+                    | "interface_declaration"
+                    | "enum_declaration"
+                    | "record_declaration" => false,
+                    _ => continue,
+                };
+                let count = self
+                    .code_lens
+                    .as_ref()
+                    .and_then(|state| state.usage_counts.get(&name.start));
                 if let Some(position) = snapshot.anchor_in_excerpt(name.start)
-                    && !server_rows.contains(&position.to_point(snapshot).row)
+                    && (count.is_some() || !server_rows.contains(&position.to_point(snapshot).row))
                 {
+                    if count == Some(&0)
+                        && is_member
+                        && let Some(end) = snapshot.anchor_in_excerpt(name.end)
+                    {
+                        unused_names.push(position..end);
+                    }
                     all_lenses.push((
                         position,
                         CodeLensItem {
-                            title: Some("Usages".into()),
+                            title: Some(
+                                count.map_or_else(|| "Usages".into(), |count| usage_title(*count)),
+                            ),
                             action: LensAction::Usages(position),
                         },
                     ));
                 }
             }
+        }
+
+        if unused_names.is_empty() {
+            if self
+                .text_highlights(HighlightKey::UnusedDeclaration, cx)
+                .is_some()
+            {
+                self.clear_highlights(HighlightKey::UnusedDeclaration, cx);
+            }
+        } else {
+            let style = HighlightStyle {
+                color: Some(cx.theme().colors().text_muted),
+                ..Default::default()
+            };
+            self.highlight_text(HighlightKey::UnusedDeclaration, unused_names, style, cx);
         }
 
         let mut new_lines_by_row = group_lenses_by_row(all_lenses, snapshot)
@@ -485,6 +598,32 @@ impl Editor {
             .lsp_server_capabilities
             .values()
             .any(|caps| caps.code_lens_provider.is_some())
+    }
+
+    /// Updates the existing Usages lens after a semantic lookup, without indexing on file open.
+    pub(super) fn record_usage_count(
+        &mut self,
+        name: text::Anchor,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.code_lens.as_mut() else {
+            return;
+        };
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        if snapshot
+            .as_singleton()
+            .is_none_or(|buffer| buffer.remote_id() != name.buffer_id)
+        {
+            return;
+        }
+        state.usage_counts.insert(name, count);
+        let actions = state
+            .actions
+            .get(&name.buffer_id)
+            .cloned()
+            .unwrap_or_default();
+        self.apply_lens_actions_for_buffer(name.buffer_id, actions, &snapshot, cx);
     }
 
     pub fn code_lens_enabled(&self) -> bool {
@@ -633,6 +772,7 @@ impl Editor {
     }
 
     pub(super) fn clear_code_lenses(&mut self, cx: &mut Context<Self>) {
+        self.clear_highlights(HighlightKey::UnusedDeclaration, cx);
         if let Some(code_lens) = self.code_lens.take() {
             let all_blocks = code_lens
                 .blocks
@@ -661,7 +801,14 @@ fn rendered_text_matches(a: &CodeLensLine, b: &CodeLensLine) -> bool {
             displayed_title(x) == displayed_title(y)
                 && match (&x.action, &y.action) {
                     (LensAction::Usages(left), LensAction::Usages(right)) => left == right,
-                    (LensAction::Server(_), LensAction::Server(_)) => true,
+                    (LensAction::Server(left), LensAction::Server(right)) => {
+                        // Equal counts may refer to different call sites after an edit.
+                        if usage_locations(left).is_some() || usage_locations(right).is_some() {
+                            left == right
+                        } else {
+                            true
+                        }
+                    }
                     _ => false,
                 }
         })
@@ -849,6 +996,245 @@ mod tests {
         scroll::ScrollAnchor,
         test::{build_editor_with_project, editor_lsp_test_context::EditorLspTestContext},
     };
+
+    /// A completed Kotlin index must populate visible counts without a selection or a click.
+    #[gpui::test]
+    async fn test_kotlin_usages_after_indexing(cx: &mut TestAppContext) {
+        use serde_json::{Value, json};
+
+        // The import phase is a JetBrains protocol extension.
+        enum ImportState {}
+        impl lsp::request::Request for ImportState {
+            type Params = Value;
+            type Result = Value;
+            const METHOD: &'static str = "intellij/workspaceImportState";
+        }
+
+        init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| settings.code_lens = Some(CodeLens::On));
+        let language = language::Language::new(
+            language::LanguageConfig {
+                name: "Kotlin".into(),
+                matcher: language::LanguageMatcher {
+                    path_suffixes: vec!["kt".into()],
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            None,
+        );
+        let mut cx = EditorLspTestContext::new_with_adapter(
+            language,
+            FakeLspAdapter {
+                name: "kotlin-lsp",
+                capabilities: lsp::ServerCapabilities {
+                    references_provider: Some(lsp::OneOf::Left(true)),
+                    code_lens_provider: Some(lsp::CodeLensOptions {
+                        resolve_provider: Some(false),
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.lsp
+            .set_request_handler::<lsp::request::CodeLensRequest, _, _>(|_, _| async {
+                Ok(Some(Vec::new()))
+            });
+        cx.lsp
+            .set_request_handler::<ImportState, _, _>(|_, _| async {
+                Ok(json!({"phase":"FINISHED","folders":[{"status":"SUCCESS"}]}))
+            });
+        cx.lsp
+            .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(|_, _| async {
+                let symbols = [(0, "unused", 7), (1, "used", 12)].map(|(line, name, kind)| {
+                    let range = lsp::Range::new(
+                        lsp::Position::new(line, 4),
+                        lsp::Position::new(line, 4 + name.len() as u32),
+                    );
+                    serde_json::from_value(
+                        json!({"name":name,"kind":kind,"range":range,"selectionRange":range}),
+                    )
+                    .unwrap()
+                });
+                Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols.into())))
+            });
+        let mut refs =
+            cx.set_request_handler::<lsp::request::References, _, _>(|uri, params, _| async move {
+                assert!(!params.context.include_declaration);
+                let range = lsp::Range::new(lsp::Position::new(2, 0), lsp::Position::new(2, 4));
+                let locations = if params.text_document_position.position.line == 1 {
+                    vec![
+                        lsp::Location::new(uri.clone(), range),
+                        lsp::Location::new(uri, range),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                Ok(Some(locations))
+            });
+        let token = lsp::ProgressToken::Number(77);
+        cx.lsp
+            .request::<lsp::request::WorkDoneProgressCreate>(
+                lsp::WorkDoneProgressCreateParams {
+                    token: token.clone(),
+                },
+                Duration::from_secs(10),
+            )
+            .await
+            .into_response()
+            .unwrap();
+        cx.notify::<lsp::notification::Progress>(lsp::ProgressParams {
+            token: token.clone(),
+            value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::Begin(
+                lsp::WorkDoneProgressBegin {
+                    title: "Indexing".into(),
+                    ..Default::default()
+                },
+            )),
+        });
+        cx.set_state("val unused = 0\nfun used() {}\nused()ˇ");
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(refs.next().now_or_never().is_none());
+        cx.notify::<lsp::notification::Progress>(lsp::ProgressParams {
+            token,
+            value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::End(
+                Default::default(),
+            )),
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.editor(|editor, _, cx| {
+            let labels = code_lens_assertion_text(editor, cx);
+            assert!(labels.contains("Lenses: no usages"), "{labels}");
+            assert!(labels.contains("Lenses: 1 usage"), "{labels}");
+            let ranges = editor
+                .text_highlights(super::HighlightKey::UnusedDeclaration, cx)
+                .unwrap()
+                .1;
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(ranges[0].start.to_point(&snapshot), Point::new(0, 4));
+            assert_eq!(ranges[0].end.to_point(&snapshot), Point::new(0, 10));
+        });
+    }
+
+    /// Exercises declaration filtering, duplicate locations, and highlight cleanup after a lookup.
+    #[gpui::test]
+    async fn test_android_usage_lens_after_reference_search(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| settings.code_lens = Some(CodeLens::On));
+        // The test grammar shares Kotlin's function_declaration node and outline name capture.
+        let language = language::Language::new(
+            language::LanguageConfig {
+                name: "Kotlin".into(),
+                matcher: language::LanguageMatcher {
+                    path_suffixes: vec!["kt".into()],
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        )
+        .with_outline_query("(function_declaration name: (identifier) @name) @item")
+        .unwrap();
+        let mut cx = EditorLspTestContext::new(
+            language,
+            lsp::ServerCapabilities {
+                references_provider: Some(lsp::OneOf::Left(true)),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_state("function heˇllo() {}\nhello();\nhello();");
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(|_, _| async {
+                anyhow::bail!("Index unavailable")
+            });
+        let unavailable = cx
+            .update_editor(|editor, _, cx| {
+                let project = editor.project.clone().unwrap();
+                editor.find_all_references_locations(&project, cx).unwrap()
+            })
+            .await
+            .unwrap();
+        assert!(unavailable.is_empty());
+        cx.editor(|editor, _, cx| {
+            assert!(code_lens_assertion_text(editor, cx).contains("Lenses: Usages\n"));
+            assert!(
+                editor
+                    .text_highlights(super::HighlightKey::UnusedDeclaration, cx)
+                    .is_none()
+            );
+        });
+        for (count, label) in [
+            (0, "no usages"),
+            (1, "1 usage"),
+            (2, "2 usages"),
+            (0, "no usages"),
+        ] {
+            cx.lsp
+                .set_request_handler::<lsp::request::References, _, _>(
+                    move |params, _| async move {
+                        let uri = params.text_document_position.text_document.uri;
+                        let location = |line, column| {
+                            lsp::Location::new(
+                                uri.clone(),
+                                lsp::Range::new(
+                                    lsp::Position::new(line, column),
+                                    lsp::Position::new(line, column + 5),
+                                ),
+                            )
+                        };
+                        let mut locations = vec![location(0, 9)];
+                        for line in 1..=count {
+                            locations.extend([location(line, 0), location(line, 0)]);
+                        }
+                        Ok(Some(locations))
+                    },
+                );
+            let locations = cx
+                .update_editor(|editor, _, cx| {
+                    let project = editor.project.clone().unwrap();
+                    editor.find_all_references_locations(&project, cx).unwrap()
+                })
+                .await
+                .unwrap();
+            assert_eq!(locations.len(), count as usize);
+            cx.editor(|editor, _, cx| {
+                assert!(
+                    code_lens_assertion_text(editor, cx).contains(&format!("Lenses: {label}\n"))
+                );
+                let highlights = editor.text_highlights(super::HighlightKey::UnusedDeclaration, cx);
+                if count == 0 {
+                    let ranges = highlights.unwrap().1;
+                    let snapshot = editor.buffer().read(cx).snapshot(cx);
+                    assert_eq!(ranges.len(), 1);
+                    assert_eq!(ranges[0].start.to_point(&snapshot), Point::new(0, 9));
+                    assert_eq!(ranges[0].end.to_point(&snapshot), Point::new(0, 14));
+                } else {
+                    assert!(highlights.is_none());
+                }
+            });
+        }
+        cx.update_editor(|editor, _, cx| {
+            editor.clear_code_lenses(cx);
+            assert!(
+                editor
+                    .text_highlights(super::HighlightKey::UnusedDeclaration, cx)
+                    .is_none()
+            );
+        });
+    }
 
     #[gpui::test]
     async fn test_code_lens_blocks(cx: &mut TestAppContext) {
@@ -1612,8 +1998,11 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_code_lens_disabled_by_default(cx: &mut TestAppContext) {
+    async fn test_code_lens_disabled(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
+        update_test_editor_settings(cx, &|settings| {
+            settings.code_lens = Some(CodeLens::Off);
+        });
 
         let mut cx = EditorLspTestContext::new_typescript(
             lsp::ServerCapabilities {
@@ -1798,6 +2187,13 @@ mod tests {
     #[gpui::test]
     async fn test_code_lens_resolve_only_visible(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
+        // The expected visible rows below depend on the editor's line height.
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.theme.buffer_font_size = Some(15.0.into());
+                settings.theme.buffer_line_height = Some(Default::default());
+            });
+        });
         update_test_editor_settings(cx, &|settings| {
             settings.code_lens = Some(CodeLens::On);
         });

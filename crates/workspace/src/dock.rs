@@ -1269,6 +1269,10 @@ impl Render for Dock {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context(cx);
         if let Some(entry) = self.visible_entry() {
+            let studio_layout = self
+                .workspace
+                .upgrade()
+                .is_some_and(|workspace| workspace.read(cx).tool_rail_layout.read(cx).is_some());
             let position = self.position;
             let create_resize_handle = || {
                 let handle = div()
@@ -1344,7 +1348,8 @@ impl Render for Dock {
                     Axis::Horizontal => this.w_full().h_full().flex_row(),
                     Axis::Vertical => this.h_full().w_full().flex_col(),
                 })
-                .map(|this| match self.position() {
+                // Studio's panel gutter already separates the dock from its neighbors.
+                .when(!studio_layout, |this| match self.position() {
                     DockPosition::Left => this.border_r_1(),
                     DockPosition::Right => this.border_l_1(),
                     DockPosition::Bottom => this.border_t_1(),

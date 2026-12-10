@@ -330,7 +330,7 @@ fn general_page(cx: &App) -> SettingsPage {
                 description: "When opening Zed, avoid Restricted Mode by auto-trusting all projects, enabling use of all features without having to give permission to each new project.",
                 field: Box::new(SettingField {
                     organization_override: None,
-                    json_path: Some("session.trust_all_projects"),
+                    json_path: Some("session.trust_all_worktrees"),
                     pick: |settings_content| {
                         settings_content
                             .session

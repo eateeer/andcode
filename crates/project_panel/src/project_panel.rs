@@ -6197,15 +6197,23 @@ impl ProjectPanel {
         let depth = details.depth;
         let worktree_id = details.worktree_id;
 
-        let bg_color = if is_marked {
+        let worktree = self.project.read(cx).worktree_for_id(worktree_id, cx);
+        let absolute_path = worktree
+            .as_ref()
+            .map(|tree| tree.read(cx).absolutize(&path));
+        let excluded = layout
+            .zip(absolute_path.as_deref())
+            .is_some_and(|(layout, path)| layout.is_excluded(path));
+        let selected = is_marked || (studio_layout && is_active);
+        let bg_color = if selected {
             item_colors.marked
-        } else if layout.is_some() && details.is_ignored {
+        } else if excluded {
             cx.theme().status().ignored_background
         } else {
             item_colors.default
         };
 
-        let bg_hover_color = if is_marked {
+        let bg_hover_color = if selected {
             item_colors.marked
         } else {
             item_colors.hover
@@ -6284,10 +6292,6 @@ impl ProjectPanel {
             (entry_id.to_proto() as usize).into()
         };
 
-        let worktree = self.project.read(cx).worktree_for_id(worktree_id, cx);
-        let absolute_path = worktree
-            .as_ref()
-            .map(|tree| tree.read(cx).absolutize(&path));
         let is_module = kind.is_dir()
             && layout
                 .zip(absolute_path.as_ref())
@@ -6308,7 +6312,10 @@ impl ProjectPanel {
             };
             let asset = if path.is_empty() && studio_layout {
                 Some("platform/nodes/module")
-            } else if details.is_ignored && matches!(path.file_name(), Some(".gradle" | "build")) {
+            } else if layout.zip(absolute_path.as_deref()).map_or_else(
+                || details.is_ignored && matches!(path.file_name(), Some(".gradle" | "build")),
+                |(layout, path)| layout.excluded_directories.contains(path),
+            ) {
                 Some("platform/nodes/excludeRoot")
             } else if contains(&path, "src/main/AndroidManifest.xml")
                 && (is_module

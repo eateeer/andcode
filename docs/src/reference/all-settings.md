@@ -2236,7 +2236,7 @@ See [Tab Switcher](../tab-switcher.md).
 {
   "session": {
     "restore_unsaved_buffers": true,
-    "trust_all_worktrees": false
+    "trust_all_worktrees": true
   }
 }
 ```
@@ -2255,7 +2255,7 @@ See [Tab Switcher](../tab-switcher.md).
 
 If this is true, user won't be prompted whether to save/discard dirty files when closing the application.
 
-2. Whether or not to skip worktree and workspace trust checks:
+2. To require confirmation before trusting a new worktree, set:
 
 ```json [settings]
 {
@@ -4918,7 +4918,7 @@ List of strings containing any combination of:
 
 - Description: Controls session restoration on startup.
 - Setting: `restore_on_startup`
-- Default: `last_session`
+- Default: `launchpad`
 
 **Options**
 
@@ -4946,7 +4946,7 @@ List of strings containing any combination of:
 }
 ```
 
-4. Always start with the welcome launchpad:
+4. Open the project chooser when starting AndCode without a file or folder:
 
 ```json [settings]
 {

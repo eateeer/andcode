@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use collections::{HashMap, HashSet};
 use extension::{Extension, ExtensionLanguageServerProxy, WorktreeDelegate};
 use futures::{FutureExt, future::join_all, lock::OwnedMutexGuard};
-use gpui::{App, AppContext, AsyncApp, Task};
+use gpui::{App, AppContext, AsyncApp, Entity, EntityId, Global, Task};
 use language::{
     BinaryStatus, CodeLabel, DynLspInstaller, HighlightId, Language, LanguageName,
     LanguageServerBinaryLocations, LspAdapter, LspAdapterDelegate, Toolchain,
@@ -22,6 +22,49 @@ use serde_json::Value;
 use util::{ResultExt, maybe, rel_path::RelPath};
 
 use crate::{LanguageServerRegistryProxy, LspAccess};
+
+/// The same checkout can be open in independent project windows with different run configurations.
+#[derive(Default)]
+struct AndroidJdtVariants(HashMap<(EntityId, project::WorktreeId), (String, String)>);
+impl Global for AndroidJdtVariants {}
+
+/// Invalidate the bundled Java model when either the application module or its variant changes.
+pub fn select_android_jdt_variant(
+    store: &Entity<project::LspStore>,
+    tree: &Entity<project::Worktree>,
+    module: &str,
+    variant: &str,
+    cx: &mut App,
+) {
+    if paths::bundled_android_languages_dir().is_none() {
+        return;
+    }
+    let worktree_id = tree.read(cx).id();
+    let key = (store.entity_id(), worktree_id);
+    let selections = &mut cx.default_global::<AndroidJdtVariants>().0;
+    if let Some((old_module, old_variant)) = selections.get(&key)
+        && old_module == module
+        && old_variant == variant
+    {
+        return;
+    }
+    if selections
+        .insert(key, (module.to_owned(), variant.to_owned()))
+        .is_none()
+    {
+        cx.observe_release(tree, move |_, cx| {
+            cx.global_mut::<AndroidJdtVariants>().0.remove(&key);
+        })
+        .detach();
+    }
+    store.update(cx, |store, cx| {
+        store.refresh_worktree_language_server(
+            worktree_id,
+            &LanguageServerName::new_static("jdtls"),
+            cx,
+        );
+    });
+}
 
 /// An adapter that allows an [`LspAdapterDelegate`] to be used as a [`WorktreeDelegate`].
 struct WorktreeDelegateAdapter(pub Arc<dyn LspAdapterDelegate>);
@@ -165,18 +208,17 @@ impl ExtensionLspAdapter {
     }
 }
 
-/// Gradle loads init.d on every sync. Kotlin LSP deletes scripts supplied through its own init-script option.
-fn install_kotlin_import_script(gradle_home: &Path) -> Result<()> {
+/// Gradle loads init.d on every sync. Each bundled script checks its server-specific environment marker.
+fn install_gradle_import_script(gradle_home: &Path, filename: &str, script: &[u8]) -> Result<()> {
     use std::io::{ErrorKind, Write as _};
 
-    const SCRIPT: &[u8] = include_bytes!("kotlin_android_import.gradle");
     let directory = gradle_home.join("init.d");
-    let path = directory.join("zedroid-kotlin-import-v1.gradle");
+    let path = directory.join(filename);
     if !path.try_exists()? {
         std::fs::create_dir_all(&directory)?;
         // The temporary file has no .gradle suffix. Concurrent Gradle builds only see the complete script.
         let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
-        temporary.write_all(SCRIPT)?;
+        temporary.write_all(script)?;
         match temporary.persist_noclobber(&path) {
             Ok(_) => return Ok(()),
             Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {}
@@ -184,7 +226,7 @@ fn install_kotlin_import_script(gradle_home: &Path) -> Result<()> {
         }
     }
     anyhow::ensure!(
-        std::fs::read(&path)? == SCRIPT,
+        std::fs::read(&path)? == script,
         "Existing Gradle init script differs from the bundled version: {}",
         path.display()
     );
@@ -205,19 +247,19 @@ impl DynLspInstaller for ExtensionLspAdapter {
             let ret = maybe!(async move {
                 let manifest = self.extension.manifest();
                 if let Some(bundle) = paths::bundled_android_languages_dir() {
+                    // Eclipse tracks files in its output folder. Keep the index and compiled outputs
+                    // isolated by checkout and model version so a new import starts with matching state.
+                    let selection = cx.update(|cx| cx.try_global::<AndroidJdtVariants>()
+                        .and_then(|variants| variants.0.get(&(delegate.status_source_id(), delegate.worktree_id())).cloned()));
+                    let project_hash = collections::FxBuildHasher.hash_one((delegate.worktree_root_path(), &selection));
+                    let jdt_workspace_key = format!("{project_hash:x}-variant-model-v5");
                     let command = match (manifest.id.as_ref(), self.language_server_id.0.as_ref()) {
                         ("kotlin", "kotlin-lsp") => Some((
                             bundle.join("kotlin/bin/intellij-server"),
                             vec!["--stdio".into()],
                         )),
                         ("java", "jdtls") => {
-                            // The upstream launcher keys its index by basename, which collides for
-                            // two checkouts of the same Android project.
-                            let project_hash =
-                                collections::FxBuildHasher.hash_one(delegate.worktree_root_path());
-                            let data = paths::languages_dir()
-                                .join("jdtls-workspaces")
-                                .join(format!("{project_hash:x}"));
+                            let data = paths::languages_dir().join("jdtls-workspaces").join(&jdt_workspace_key);
                             Some((
                                 bundle.join("jdtls/bin/jdtls"),
                                 vec![
@@ -225,6 +267,8 @@ impl DynLspInstaller for ExtensionLspAdapter {
                                     bundle
                                         .join("kotlin/jbr/Contents/Home/bin/java")
                                         .into_os_string(),
+                                    // Keep Eclipse project metadata in the per-worktree JDT LS workspace.
+                                    "--jvm-arg=-Djava.import.generatesMetadataFilesAtProjectRoot=false".into(),
                                     // Equinox otherwise writes its runtime state into the signed application.
                                     "-configuration".into(),
                                     data.join(".equinox").into_os_string(),
@@ -240,27 +284,62 @@ impl DynLspInstaller for ExtensionLspAdapter {
                         if self.language_server_id.0.as_ref() == "jdtls" {
                             // Its Python launcher imports a module from the read-only bundle.
                             env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
+                            if let Some((module, variant)) = selection {
+                                env.insert("ANDCODE_JDT_MODULE".into(), module);
+                                env.insert("ANDCODE_JDT_VARIANT".into(), variant);
+                            } else {
+                                env.remove("ANDCODE_JDT_MODULE");
+                                env.remove("ANDCODE_JDT_VARIANT");
+                            }
                         }
-                        if self.language_server_id.0.as_ref() == "kotlin-lsp"
-                            && ["settings.gradle", "settings.gradle.kts"]
+                        let gradle_import = match self.language_server_id.0.as_ref() {
+                            "jdtls" => Some((
+                                "andcode-jdt-model-v5.gradle",
+                                include_bytes!("jdt_gradle_output.gradle").as_slice(),
+                                "ANDCODE_JDT_MODEL_V5",
+                                paths::temp_dir().join("jdt-output").join(&jdt_workspace_key).to_string_lossy().into_owned(),
+                            )),
+                            "kotlin-lsp" if ["settings.gradle", "settings.gradle.kts"]
                                 .iter()
-                                .any(|file| delegate.worktree_root_path().join(file).is_file())
-                        {
+                                .any(|file| delegate.worktree_root_path().join(file).is_file()) => Some((
+                                "zedroid-kotlin-import-v1.gradle",
+                                include_bytes!("kotlin_android_import.gradle").as_slice(),
+                                "ZEDROID_KOTLIN_IMPORT",
+                                "1".to_owned(),
+                            )),
+                            _ => None,
+                        };
+                        if let Some((filename, script, marker, value)) = gradle_import {
                             let home = env
                                 .get("GRADLE_USER_HOME")
                                 .filter(|home| !home.is_empty())
                                 .map(PathBuf::from)
                                 .unwrap_or_else(|| paths::home_dir().join(".gradle"));
+                            let root = delegate.worktree_root_path();
+                            let workspace = paths::languages_dir().join("jdtls-workspaces").join(&jdt_workspace_key);
+                            let input_manifest = workspace.join("andcode-gradle-inputs-v1.json");
+                            let track_inputs = self.language_server_id.0.as_ref() == "jdtls"
+                                && ["settings.gradle", "settings.gradle.kts"].iter().any(|name| root.join(name).is_file());
+                            let root = if track_inputs { root.canonicalize()? } else { root.to_path_buf() };
+                            if track_inputs {
+                                env.insert("ANDCODE_JDT_IMPORT_ROOT".into(), root.to_string_lossy().into_owned());
+                                env.insert("ANDCODE_JDT_IMPORT_INPUTS".into(), input_manifest.to_string_lossy().into_owned());
+                            }
                             cx.background_spawn(async move {
-                                install_kotlin_import_script(&home).with_context(|| {
+                                if track_inputs {
+                                    install_gradle_import_script(&home, "andcode-jdt-inputs-v1.gradle",
+                                        include_bytes!("jdt_import_inputs.gradle"))?;
+                                    crate::jdt_import_cache::prepare(&root, &workspace, &input_manifest)?;
+                                }
+                                install_gradle_import_script(&home, filename, script).with_context(|| {
                                     format!(
-                                        "install Kotlin Gradle import support in {}",
+                                        "install {filename} in {}",
                                         home.display()
                                     )
                                 })
                             })
                             .await?;
-                            env.insert("ZEDROID_KOTLIN_IMPORT".into(), "1".into());
+                            env.insert(marker.into(), value);
                         }
                         return Ok(LanguageServerBinary {
                             path,
@@ -419,6 +498,27 @@ impl LspAdapter for ExtensionLspAdapter {
             })));
         }
         let language_server_status_source = delegate.status_source_id();
+        // JDT runs on the bundled runtime; Android's JdkImageTransform needs a full JDK with jlink.
+        let gradle_jdk = if self.language_server_id.0.as_ref() == "jdtls"
+            && self.extension.manifest().id.as_ref() == "java"
+            && paths::bundled_android_languages_dir().is_some()
+            && ["settings.gradle", "settings.gradle.kts"]
+                .iter()
+                .any(|file| root.join(file).is_file())
+        {
+            delegate
+                .shell_env()
+                .await
+                .get("JAVA_HOME")
+                .map(PathBuf::from)
+                .into_iter()
+                .chain([PathBuf::from(
+                    "/Applications/Android Studio.app/Contents/jbr/Contents/Home",
+                )])
+                .find(|jdk| jdk.is_absolute() && jdk.join("bin/jlink").is_file())
+        } else {
+            None
+        };
         let delegate = Arc::new(WorktreeDelegateAdapter(delegate.clone())) as _;
         let json_options = self
             .extension
@@ -429,13 +529,21 @@ impl LspAdapter for ExtensionLspAdapter {
                 language_server_status_source,
             )
             .await?;
-        Ok(if let Some(json_options) = json_options {
+        let options = if let Some(json_options) = json_options {
             serde_json::from_str(&json_options).with_context(|| {
                 format!("failed to parse initialization_options from extension: {json_options}")
             })?
         } else {
             None
-        })
+        };
+        if let Some(jdk) = gradle_jdk {
+            let mut defaults = serde_json::json!({"settings":{"java":{"import":{"gradle":{"java":{"home":jdk}}}}}});
+            if let Some(options) = options {
+                util::merge_json_value_into(options, &mut defaults);
+            }
+            return Ok(Some(defaults));
+        }
+        Ok(options)
     }
 
     async fn workspace_configuration(

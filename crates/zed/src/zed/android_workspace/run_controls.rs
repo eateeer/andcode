@@ -332,7 +332,7 @@ impl RunControls {
     pub(super) fn new(workspace: &Workspace, root: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut controls = Self {
             workspace: workspace.weak_handle(),
-            _language_warmup: Self::warm_language_servers(workspace.project(), &root, cx),
+            _language_warmup: Self::warm_java_language_server(workspace.project(), &root, cx),
             root,
             devices: Vec::new(),
             selected_serial: None,
@@ -349,8 +349,9 @@ impl RunControls {
         controls
     }
 
-    /// Import each source language once, even when extensions finish loading after the worktree.
-    fn warm_language_servers(
+    /// JDT can restore its Gradle model. Kotlin starts on the first Kotlin buffer because
+    /// starting it eagerly requests a fresh Gradle model even when no Kotlin file is open.
+    fn warm_java_language_server(
         project: &Entity<project::Project>,
         root: &Path,
         cx: &mut Context<Self>,
@@ -372,59 +373,44 @@ impl RunControls {
             scan.await;
             let snapshot = tree.read_with(cx, |tree, _| tree.snapshot());
             let worktree_id = snapshot.id();
-            let sources = cx
+            let source = cx
                 .background_spawn(async move {
-                    let mut sources = [None, None];
-                    for entry in snapshot.files(false, 0) {
-                        if entry.is_external || entry.is_private || entry.is_fifo {
-                            continue;
+                    snapshot.files(false, 0).find_map(|entry| {
+                        if entry.is_external
+                            || entry.is_private
+                            || entry.is_fifo
+                            || entry.path.extension() != Some("java")
+                        {
+                            return None;
                         }
-                        let (index, name) = match entry.path.extension() {
-                            Some("kt") => (0, "Kotlin"),
-                            Some("java") => (1, "Java"),
-                            _ => continue,
-                        };
-                        if let Some(parent) = entry.path.parent() {
-                            sources[index].get_or_insert_with(|| (name, parent.into_arc()));
-                        }
-                        if sources.iter().all(Option::is_some) {
-                            break;
-                        }
-                    }
-                    sources
+                        entry.path.parent().map(|parent| parent.into_arc())
+                    })
                 })
                 .await;
-            let tasks = sources.into_iter().flatten().map(|(name, path)| {
-                let registry = registry.clone();
-                let store = store.clone();
-                let mut cx = cx.clone();
-                async move {
-                    let mut changes = registry.subscribe();
-                    loop {
-                        if registry.available_language_for_name(name).is_some()
-                            && !registry.lsp_adapters(&name.into()).is_empty()
-                        {
-                            if let Some(language) = registry.language_for_name(name).await.log_err()
-                            {
-                                store
-                                    .update(&mut cx, |store, cx| {
-                                        store.warm_language_servers(
-                                            project::ProjectPath { worktree_id, path },
-                                            &language,
-                                            cx,
-                                        )
-                                    })
-                                    .log_err();
-                            }
-                            break;
-                        }
-                        if changes.next().await.is_none() {
-                            break;
-                        }
+            let Some(path) = source else { return };
+            let name = "Java";
+            let mut changes = registry.subscribe();
+            loop {
+                if registry.available_language_for_name(name).is_some()
+                    && !registry.lsp_adapters(&name.into()).is_empty()
+                {
+                    if let Some(language) = registry.language_for_name(name).await.log_err() {
+                        store
+                            .update(cx, |store, cx| {
+                                store.warm_language_servers(
+                                    project::ProjectPath { worktree_id, path },
+                                    &language,
+                                    cx,
+                                )
+                            })
+                            .log_err();
                     }
+                    break;
                 }
-            });
-            futures::future::join_all(tasks).await;
+                if changes.next().await.is_none() {
+                    break;
+                }
+            }
         })
     }
 
@@ -510,6 +496,28 @@ impl RunControls {
         })
     }
 
+    /// Gradle sync and manual selection must point the Java index at the same run configuration.
+    fn select_variant(&mut self, variant: Variant, cx: &mut Context<Self>) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            let project = workspace.read(cx).project().read(cx);
+            let store = project.lsp_store();
+            let tree = project
+                .visible_worktrees(cx)
+                .find(|tree| tree.read(cx).abs_path().as_ref() == self.root.as_path());
+            if let Some(tree) = tree {
+                language_extension::select_android_jdt_variant(
+                    &store,
+                    &tree,
+                    &variant.module,
+                    &variant.name,
+                    cx,
+                );
+            }
+        }
+        self.selected = Some(variant);
+        cx.notify();
+    }
+
     pub(super) fn run(&mut self, cx: &mut Context<Self>) {
         self.start(ToolbarAction::Run, cx);
     }
@@ -544,25 +552,26 @@ impl RunControls {
             let result: Result<String> = async {
                 let variant = if sync {
                     let variants = variants(&root).await?;
-                    let selected = old
-                        .as_ref()
-                        .and_then(|old| {
-                            variants.iter().find(|variant| {
-                                variant.module == old.module && variant.name == old.name
+                    this.update(cx, |this, cx| -> Result<_> {
+                        // A user may choose another variant while Gradle enumerates the new model.
+                        let selected = this
+                            .selected
+                            .as_ref()
+                            .and_then(|current| {
+                                variants.iter().find(|variant| {
+                                    variant.module == current.module && variant.name == current.name
+                                })
                             })
-                        })
-                        .or_else(|| variants.first())
-                        .cloned()
-                        .context("No application variant")?;
-                    this.update(cx, |this, cx| {
-                        this.selected = Some(selected.clone());
+                            .or_else(|| variants.first())
+                            .cloned()
+                            .context("No application variant")?;
+                        this.select_variant(selected.clone(), cx);
                         this.variants = variants;
                         if action != ToolbarAction::Sync {
                             this.progress = Some(Phase::Building);
                         }
-                        cx.notify();
-                    })?;
-                    selected
+                        Ok(selected)
+                    })??
                 } else {
                     old.context("Select a run configuration")?
                 };
@@ -615,7 +624,7 @@ impl RunControls {
         cx.notify();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
         if matches!(self.progress, Some(Phase::Stopping)) {
             return;
         }
@@ -654,6 +663,7 @@ impl RunControls {
         &self,
         entity: WeakEntity<Self>,
         rail: bool,
+        cx: &App,
     ) -> PopoverMenu<ContextMenu> {
         let label = self
             .selected_device()
@@ -669,9 +679,16 @@ impl RunControls {
             menu.trigger(super::tool_button(
                 "Running Devices",
                 IconName::StudioRunningDevices,
+                cx,
             ))
         } else {
-            menu.trigger(selector("device", label, IconName::StudioPhone))
+            menu.trigger(selector(
+                "device",
+                label,
+                IconName::StudioPhone,
+                super::studio_icon_color(cx),
+                cx,
+            ))
         };
         menu.menu(move |window, cx| {
             let controls = entity.upgrade()?;
@@ -718,6 +735,7 @@ impl RunControls {
         &self,
         entity: WeakEntity<Self>,
         rail: bool,
+        cx: &App,
     ) -> PopoverMenu<ContextMenu> {
         let label = self
             .selected
@@ -729,9 +747,16 @@ impl RunControls {
             menu.trigger(super::tool_button(
                 "Build Variants",
                 IconName::StudioBuildVariants,
+                cx,
             ))
         } else {
-            menu.trigger(selector("variant", label, IconName::StudioAndroid))
+            menu.trigger(selector(
+                "variant",
+                label,
+                IconName::StudioAndroid,
+                Color::Custom(gpui::rgb(0x3ddc84).into()),
+                cx,
+            ))
         };
         menu.menu(move |window, cx| {
             let controls = entity.upgrade()?;
@@ -749,8 +774,7 @@ impl RunControls {
                         None,
                         move |_, cx| {
                             controls.update(cx, |this, cx| {
-                                this.selected = Some(variant.clone());
-                                cx.notify();
+                                this.select_variant(variant.clone(), cx);
                             })
                         },
                     );
@@ -764,14 +788,14 @@ impl RunControls {
     }
 }
 
-fn selector(id: &'static str, label: String, icon: IconName) -> Button {
+fn selector(id: &'static str, label: String, icon: IconName, color: Color, cx: &App) -> Button {
     Button::new(id, label)
         .label_size(LabelSize::Small)
-        .start_icon(Icon::new(icon).size(IconSize::Small).color(Color::Success))
+        .start_icon(Icon::new(icon).size(IconSize::Small).color(color))
         .end_icon(
             Icon::new(IconName::ChevronDown)
                 .size(IconSize::XSmall)
-                .color(Color::Muted),
+                .color(super::studio_icon_color(cx)),
         )
 }
 
@@ -826,11 +850,10 @@ impl Render for RunControls {
         } else {
             ("Run", studio_action_icon("run", cx).into_any_element())
         };
-        let button = |id, icon, color| super::tool_button(id, icon).icon_color(color);
         h_flex()
             .gap_1()
-            .child(self.device_menu(cx.weak_entity(), false))
-            .child(self.config_menu(cx.weak_entity(), false))
+            .child(self.device_menu(cx.weak_entity(), false, cx))
+            .child(self.config_menu(cx.weak_entity(), false, cx))
             .child(
                 run_button("android-run", label, icon, busy)
                     .tooltip(ui::Tooltip::for_action_title(label, &super::Run))
@@ -844,17 +867,18 @@ impl Render for RunControls {
                         studio_action_icon("stop", cx),
                         matches!(self.progress, Some(Phase::Stopping)),
                     )
+                    .tooltip(ui::Tooltip::for_action_title("Stop", &super::Stop))
                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                 )
             })
             .child(div().mx_1().w_px().h_4().bg(cx.theme().colors().border))
             .child(
-                button("Gradle Sync", IconName::StudioGradleSync, Color::Muted)
+                super::tool_button("Gradle Sync", IconName::StudioGradleSync, cx)
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.start(ToolbarAction::Sync, cx))),
             )
             .child(
-                button("Search Everywhere", IconName::MagnifyingGlass, Color::Muted)
+                super::tool_button("Search Everywhere", IconName::MagnifyingGlass, cx)
                     .tooltip(ui::Tooltip::for_action_title(
                         "Search Everywhere",
                         &super::SearchEverywhere,
@@ -864,7 +888,7 @@ impl Render for RunControls {
                     }),
             )
             .child(
-                button("Settings", IconName::Settings, Color::Muted).on_click(|_, window, cx| {
+                super::tool_button("Settings", IconName::Settings, cx).on_click(|_, window, cx| {
                     window.dispatch_action(Box::new(zed_actions::OpenSettings), cx)
                 }),
             )
@@ -875,7 +899,7 @@ impl Render for RunControls {
 pub(super) struct RunStatusItem(pub(super) Entity<Option<ToolRailLayout>>);
 
 impl Render for RunStatusItem {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(controls) = self
             .0
             .read(cx)
@@ -893,6 +917,8 @@ impl Render for RunStatusItem {
             .id("android-run-status")
             .role(gpui::Role::Status)
             .aria_label(message.clone())
+            // Leave room for the editor indicators when a Gradle error includes a long path.
+            .max_w(window.viewport_size().width / 3.)
             .min_w_0()
             .gap_1()
             .when(controls.progress.is_some(), |row| {

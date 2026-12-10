@@ -29,7 +29,7 @@ use terminal_view::terminal_panel::TerminalPanel;
 use ui::{Tooltip, prelude::*};
 use util::ResultExt;
 use workspace::{
-    Panel, ToolRailLayout, Workspace,
+    Panel, StudioProjectAccent, ToolRailLayout, Workspace,
     dock::{DockPosition, PanelEvent},
 };
 
@@ -38,6 +38,8 @@ actions!(
     [
         /// Builds and launches the selected Android configuration.
         Run,
+        /// Stops the current Android build or running application.
+        Stop,
         /// Searches project files, symbols, and available commands.
         SearchEverywhere,
         /// Toggles the Android tool window layout for this workspace.
@@ -59,7 +61,7 @@ pub(super) fn init(
     let status = cx.new(|_| RunStatusItem(workspace.tool_rail_layout.clone()));
     workspace
         .status_bar()
-        .update(cx, |bar, cx| bar.add_left_item(status, window, cx));
+        .update(cx, |bar, cx| bar.add_right_item(status, window, cx));
     workspace.register_action(|workspace, _: &SearchEverywhere, window, cx| {
         search_everywhere::toggle(workspace, window, cx);
     });
@@ -70,7 +72,11 @@ pub(super) fn init(
             .as_ref()
             .and_then(|layout| layout.title_bar.clone().downcast::<RunControls>().ok());
         div.when_some(controls, |div, controls| {
-            div.on_action(move |_: &Run, _, cx| controls.update(cx, RunControls::run))
+            div.on_action({
+                let controls = controls.clone();
+                move |_: &Run, _, cx| controls.update(cx, RunControls::run)
+            })
+            .on_action(move |_: &Stop, _, cx| controls.update(cx, RunControls::stop))
         })
     });
     let manual = Rc::new(Cell::new(false));
@@ -235,6 +241,8 @@ fn set_layout(
             right: right.into(),
             title_bar: controls.clone().into(),
             module_directories: Default::default(),
+            excluded_directories: Default::default(),
+            project_accent: None,
             project_title: None,
             initial_left_width: (window.viewport_size().width - px(RAIL_WIDTH * 2.)) * 0.21,
             panels: vec![
@@ -261,12 +269,18 @@ fn set_layout(
         let controls_id = controls.entity_id();
         cx.spawn(async move |_, cx| {
             let (modules, title) = studio_project_labels(&root, &fs).await;
+            let (exclusions, accent) = futures::join!(
+                studio_excluded_directories(&root, &modules, &fs),
+                studio_project_accent(&root, &fs),
+            );
             layout_handle
                 .update(cx, |layout, cx| {
                     if let Some(layout) = layout
                         && layout.title_bar.entity_id() == controls_id
                     {
                         layout.module_directories = modules;
+                        layout.excluded_directories = exclusions;
+                        layout.project_accent = accent;
                         layout.project_title = title.map(|name| (root, name));
                         cx.notify();
                     }
@@ -315,6 +329,116 @@ async fn studio_project_labels(
         None
     };
     (modules, title)
+}
+
+/// Islands stores a zero-based palette index or a custom color in the local workspace.
+async fn studio_project_accent(root: &Path, fs: &Arc<dyn Fs>) -> Option<StudioProjectAccent> {
+    // Islands' matching light and dark toolbar stops, ordered by the saved associatedIndex.
+    const ISLANDS_ACCENTS: [(u32, u32); 9] = [
+        (0xfcdfda, 0x724037),
+        (0xf5e5d1, 0x5f461c),
+        (0xe6f0c7, 0x4f4f1c),
+        (0xc7e5fe, 0x254d6f),
+        (0xd6dfff, 0x3f448d),
+        (0xf1dae3, 0x723b56),
+        (0xe9dbf0, 0x633d75),
+        (0xc5eded, 0x22534b),
+        (0xccf0da, 0x2d522e),
+    ];
+    let path = root.join(".idea/workspace.xml");
+    if !fs.is_file(&path).await {
+        return None;
+    }
+    let xml = fs.load(&path).await.log_err()?;
+    let document = roxmltree::Document::parse(&xml).log_err()?;
+    let component = document.descendants().find(|node| {
+        node.has_tag_name("component") && node.attribute("name") == Some("ProjectColorInfo")
+    })?;
+    let color: serde_json::Value = serde_json::from_str(component.text()?).log_err()?;
+    if let Some(custom) = color["customColor"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        && let Ok(custom) = u32::from_str_radix(custom.trim_start_matches('#'), 16)
+    {
+        // Custom colors can be saturated; blend them with the chrome in either theme.
+        let accent = gpui::Hsla::from(gpui::rgb(custom)).opacity(0.55);
+        return Some(StudioProjectAccent {
+            light: accent,
+            dark: accent,
+        });
+    }
+    let index = usize::try_from(color["associatedIndex"].as_u64()?).ok()?;
+    let &(light, dark) = ISLANDS_ACCENTS.get(index)?;
+    Some(StudioProjectAccent {
+        light: gpui::rgb(light).into(),
+        // The light swatches are already pastel. Soften only the saturated dark palette.
+        dark: gpui::Hsla::from(gpui::rgb(dark)).opacity(0.55),
+    })
+}
+
+/// Studio stores explicit exclusions in the module descriptors listed by the project.
+async fn studio_excluded_directories(
+    root: &Path,
+    modules: &HashSet<PathBuf>,
+    fs: &Arc<dyn Fs>,
+) -> HashSet<PathBuf> {
+    let mut excluded: HashSet<_> = modules.iter().map(|module| module.join("build")).collect();
+    excluded.insert(root.join(".gradle"));
+    let index = root.join(".idea/modules.xml");
+    if !fs.is_file(&index).await {
+        return excluded;
+    }
+    let Some(xml) = fs.load(&index).await.log_err() else {
+        return excluded;
+    };
+    let Some(index) = roxmltree::Document::parse(&xml).log_err() else {
+        return excluded;
+    };
+    for module in index
+        .descendants()
+        .filter(|node| node.has_tag_name("module"))
+    {
+        let Some(path) = module
+            .attribute("filepath")
+            .and_then(|path| path.strip_prefix("$PROJECT_DIR$/"))
+            .map(|path| util::paths::normalize_path(&root.join(path)))
+            .filter(|path| {
+                path.starts_with(root) && path.extension().is_some_and(|ext| ext == "iml")
+            })
+        else {
+            continue;
+        };
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let Some(xml) = fs.load(&path).await.log_err() else {
+            continue;
+        };
+        let Some(document) = roxmltree::Document::parse(&xml).log_err() else {
+            continue;
+        };
+        for folder in document
+            .descendants()
+            .filter(|node| node.has_tag_name("excludeFolder"))
+        {
+            let Some(url) = folder.attribute("url") else {
+                continue;
+            };
+            let directory = url
+                .strip_prefix("file://$MODULE_DIR$/")
+                .map(|path| parent.join(path))
+                .or_else(|| {
+                    url.strip_prefix("file://$PROJECT_DIR$/")
+                        .map(|path| root.join(path))
+                });
+            if let Some(directory) = directory.map(|path| util::paths::normalize_path(&path))
+                && directory.starts_with(root)
+            {
+                excluded.insert(directory);
+            }
+        }
+    }
+    excluded
 }
 
 fn toggle_panel<P: Panel>(
@@ -401,7 +525,7 @@ impl ToolRail {
             .as_ref()
             .and_then(|dock| dock.read(cx).visible_panel())
             .is_some_and(|panel| panel.persistent_name() == P::persistent_name());
-        tool_button(label, icon)
+        tool_button(label, icon, cx)
             .aria_expanded(open)
             .toggle_state(open)
             .disabled(dock.is_none())
@@ -430,7 +554,7 @@ impl Render for ToolRail {
                 .child(
                     self.controls
                         .read(cx)
-                        .device_menu(self.controls.downgrade(), true),
+                        .device_menu(self.controls.downgrade(), true, cx),
                 )
                 .child(self.panel_button::<PreviewPanel<ToggleDeviceExplorer>>(
                     "Device Explorer",
@@ -456,12 +580,12 @@ impl Render for ToolRail {
             .child(
                 self.controls
                     .read(cx)
-                    .config_menu(self.controls.downgrade(), true),
+                    .config_menu(self.controls.downgrade(), true, cx),
             )
             .child(div().flex_1())
             .child(self.panel_button::<LogcatPanel>("Logcat", IconName::StudioLogcat, cx))
             .child(
-                tool_button("Git", IconName::StudioGit)
+                tool_button("Git", IconName::StudioGit, cx)
                     .disabled(!has_repository)
                     .toggle_state(graph_open)
                     .on_click(|_, window, cx| {
@@ -475,12 +599,23 @@ impl Render for ToolRail {
     }
 }
 
-fn tool_button(label: &'static str, icon: IconName) -> IconButton {
+/// Studio's monochrome SVGs use different strokes on light and dark surfaces.
+fn studio_icon_color(cx: &App) -> Color {
+    let stroke = if cx.theme().appearance().is_light() {
+        0x6c707e
+    } else {
+        0xced0d6
+    };
+    Color::Custom(gpui::rgb(stroke).into())
+}
+
+fn tool_button(label: &'static str, icon: IconName, cx: &App) -> IconButton {
     IconButton::new(label, icon)
+        .icon_color(studio_icon_color(cx))
         .icon_size(IconSize::Custom(rems_from_px(20_f32)))
         .size(ButtonSize::Large)
         .width(px(30.))
-        .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+        .selected_style(ButtonStyle::Tinted(ui::TintColor::Selected))
         .aria_label(label)
         .tooltip(Tooltip::text(label))
 }
@@ -574,7 +709,7 @@ impl<T: PreviewTool> Render for PreviewPanel<T> {
         let device = self
             .controls
             .read(cx)
-            .device_menu(self.controls.downgrade(), false);
+            .device_menu(self.controls.downgrade(), false, cx);
         let panel = v_flex()
             .size_full()
             .track_focus(&self.focus)
@@ -598,8 +733,8 @@ impl<T: PreviewTool> Render for PreviewPanel<T> {
                     h_flex()
                         .px_2()
                         .gap_1()
-                        .child(tool_button("Refresh", IconName::RotateCw).disabled(true))
-                        .child(tool_button("Export", IconName::Download).disabled(true)),
+                        .child(tool_button("Refresh", IconName::RotateCw, cx).disabled(true))
+                        .child(tool_button("Export", IconName::Download, cx).disabled(true)),
                 )
                 .child(
                     h_flex()

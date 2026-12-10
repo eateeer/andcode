@@ -149,6 +149,12 @@ pub(crate) fn andcode_macos(
         "${{ endsWith(github.ref_name, '-pre') && 'preview' || 'stable' }}"
     };
     let mut build_jobs = Vec::new();
+    // Both architectures and the publisher must use the version chosen before compilation.
+    let nightly_version =
+        nightly_check.map(|(check, _)| format!("${{{{ needs.{}.outputs.version }}}}", check.name));
+    // The schedule event itself always points to the default branch.
+    let nightly_revision =
+        nightly_check.map(|(check, _)| format!("${{{{ needs.{}.outputs.revision }}}}", check.name));
     for (arch, asset) in [
         (Arch::AARCH64, assets::MAC_AARCH64),
         (Arch::X86_64, assets::MAC_X86_64),
@@ -161,7 +167,13 @@ pub(crate) fn andcode_macos(
                 job.needs([check.name.clone()])
             })
             .runs_on("macos-26")
-            .add_step(steps::checkout_repo())
+            .add_step(steps::checkout_repo().when_some(nightly_revision.as_ref(), |step, revision| step.with_ref(revision)))
+            .when_some(nightly_version.as_ref(), |job, version| {
+                job.add_env(("NIGHTLY_VERSION", version.clone())).add_step(named::bash(indoc::indoc! {r#"
+                    sed -i '' "/^\[package\]$/,/^\[/s/^version = .*/version = \"$NIGHTLY_VERSION\"/" crates/zed/Cargo.toml
+                    cargo update --workspace
+                "#}))
+            })
             .add_step(named::bash("xcodebuild -downloadComponent MetalToolchain"))
             .add_step(
                 named::bash(format!(
@@ -169,22 +181,42 @@ pub(crate) fn andcode_macos(
                 ))
                 .add_env(("CHANNEL", channel)),
             )
+            .when(nightly_check.is_some(), |job| {
+                job.add_step(named::bash(format!(
+                    "test \"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'target/{target}/release/dmg/Andcode Nightly.app/Contents/Info.plist')\" = \"$NIGHTLY_VERSION\""
+                )))
+            })
             .add_step(upload_artifact(&format!("target/{target}/release/{asset}")));
         build_jobs.push(name.clone());
         workflow = workflow.add_job(name, build);
     }
 
+    if let Some((check, _)) = nightly_check {
+        build_jobs.push(check.name.clone());
+    }
     let publish = Job::default()
         .needs(build_jobs)
         .runs_on("ubuntu-latest")
         .permissions(Permissions::default().contents(Level::Write))
+        .when_some(nightly_revision, |job, revision| job.add_env(("NIGHTLY_REVISION", revision)))
+        .when_some(nightly_version.as_ref(), |job, version| {
+            job.add_env(("NIGHTLY_VERSION", version.clone()))
+                .add_step(steps::checkout_repo())
+        })
         .add_step(download_workflow_artifacts())
         .add_step(named::bash(indoc::indoc! {r#"
             tag="$GITHUB_REF_NAME"
             flags=(--verify-tag)
             if [[ "$CHANNEL" == nightly ]]; then
-                tag="nightly-$GITHUB_SHA"
-                flags=(--target "$GITHUB_SHA" --prerelease)
+                # A failed-job retry can reuse artifacts built before a newer nightly was published.
+                current=$(bash script/andcode-nightly-version "$NIGHTLY_REVISION")
+                if [[ "$current" == published ]]; then exit 0; fi
+                if [[ "$current" != "$NIGHTLY_VERSION" ]]; then
+                    echo "Nightly version changed. Re-run all jobs to rebuild the disk images." >&2
+                    exit 1
+                fi
+                tag="nightly-$NIGHTLY_REVISION"
+                flags=(--target "$NIGHTLY_REVISION" --prerelease)
             elif [[ "$CHANNEL" == preview ]]; then
                 flags+=(--prerelease)
             fi
@@ -198,7 +230,7 @@ pub(crate) fn andcode_macos(
             fi
             gh release upload "$tag" "${assets[@]}" --clobber
             if [[ "$CHANNEL" == nightly ]]; then
-                gh release edit "$tag" --draft=false
+                gh release edit "$tag" --title "Andcode Nightly $NIGHTLY_VERSION" --draft=false
             fi
         "#})
         .add_env(("CHANNEL", channel))

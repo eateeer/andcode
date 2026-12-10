@@ -2955,6 +2955,55 @@ mod tests {
         futures::future::join_all(all_tasks).await;
     }
 
+    /// Read-only language server work must stay inspectable as individual tasks finish.
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    async fn test_click_read_only_processes(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/root"), json!({"main.rs": ""}))
+            .await;
+        let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+        let registry = project.read_with(cx, |project, _| project.languages().clone());
+        registry.add(rust_lang());
+        let mut servers = registry.register_fake_lsp("Rust", language::FakeLspAdapter::default());
+        let _buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/root/main.rs"), cx)
+            })
+            .await
+            .unwrap();
+        let server = servers.next().await.unwrap();
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let indicator = activity_indicator::ActivityIndicator::new(workspace, window, cx);
+            workspace
+                .status_bar()
+                .update(cx, |bar, cx| bar.add_left_item(indicator, window, cx));
+        });
+        server.start_progress("importing").await;
+        server.start_progress("indexing").await;
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("activity-indicator").unwrap();
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("process-row-importing").is_some());
+        assert!(cx.debug_bounds("process-row-indexing").is_some());
+
+        server.end_progress("importing");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("process-row-importing").is_none());
+        assert!(cx.debug_bounds("process-row-indexing").is_some());
+
+        server.end_progress("indexing");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("process-row-indexing").is_none());
+    }
+
     #[gpui::test]
     async fn test_partial_file_index_status_bar_message(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
@@ -5954,6 +6003,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_studio_macos_shortcuts(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+        let editor = "Workspace android_workspace > Pane > Editor mode=full extension=kt";
+        let project = "Workspace android_workspace > Dock > ProjectPanel";
+        let logcat = "Workspace android_workspace > Dock";
+        for (context, key, action) in [
+            (editor, "ctrl-r", "android::Run"),
+            (project, "ctrl-r", "android::Run"),
+            (logcat, "ctrl-r", "android::Run"),
+            (editor, "ctrl-f2", "android::Stop"),
+            (project, "ctrl-f2", "android::Stop"),
+            ("Workspace > Pane > Editor", "ctrl-f2", "debugger::Stop"),
+            (editor, "cmd-b", "editor::GoToDefinition"),
+            (editor, "cmd-[", "pane::GoBack"),
+            (editor, "cmd-alt-left", "pane::GoBack"),
+            (editor, "cmd-shift-o", "file_finder::Toggle"),
+            (editor, "cmd-shift-f", "pane::DeploySearch"),
+            (editor, "cmd-shift-a", "command_palette::Toggle"),
+            (editor, "cmd-alt-l", "editor::Format"),
+            (editor, "shift-f6", "editor::Rename"),
+            (editor, "alt-f7", "editor::FindAllReferences"),
+            (editor, "cmd-1", "project_panel::ToggleFocus"),
+            (project, "cmd-1", "workspace::CloseActiveDock"),
+            (editor, "alt-f12", "terminal_panel::Toggle"),
+        ] {
+            let bindings = base_keymap_bindings_for(
+                "keymaps/default-macos.json",
+                "keymaps/macos/jetbrains.json",
+                key,
+                context,
+                cx,
+            );
+            assert_eq!(
+                bindings.first().map(String::as_str),
+                Some(action),
+                "{key} in {context}"
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn test_studio_search_files_symbols_and_commands(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         app_state
@@ -6009,7 +6099,10 @@ mod tests {
             }
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("shift shift");
+        for _ in 0..2 {
+            cx.simulate_modifiers_change(Modifiers::shift());
+            cx.simulate_modifiers_change(Modifiers::none());
+        }
         cx.simulate_keystrokes("e x a m p l e");
         cx.simulate_keystrokes("enter");
         assert_eq!(
@@ -6422,6 +6515,7 @@ mod tests {
                 "activity_indicator",
                 "agent",
                 "agents_sidebar",
+                "android",
                 "app_menu",
                 "assistant",
                 "assistant2",
@@ -7863,6 +7957,7 @@ mod tests {
         use workspace::{OpenMode, ProjectGroupKey, Workspace, WorkspaceId};
 
         let app_state = init_test(cx);
+        enable_session_restore(cx);
 
         let dir1 = path!("/dir1");
         let dir2 = path!("/dir2");
@@ -7974,7 +8069,6 @@ mod tests {
 
         // Simulate a new session launch: replace the session so that
         // `last_session_id()` returns the ID used during workspace creation.
-        // `restore_on_startup` defaults to `LastSession`, which is what we need.
         cx.update(|cx| {
             app_state.session.update(cx, |app_session, _cx| {
                 app_session
@@ -8079,6 +8173,7 @@ mod tests {
         use workspace::{OpenMode, Workspace};
 
         let app_state = init_test(cx);
+        enable_session_restore(cx);
         cx.update(init);
 
         let dir1 = path!("/dir1");
@@ -8214,6 +8309,7 @@ mod tests {
         use session::Session;
 
         let app_state = init_test(cx);
+        enable_session_restore(cx);
         cx.update(init);
 
         let first_dir = format!("reload-restore-{}", uuid::Uuid::new_v4());
@@ -8349,6 +8445,7 @@ mod tests {
         use workspace::{OpenMode, ProjectGroupKey};
 
         let app_state = init_test(cx);
+        enable_session_restore(cx);
 
         let fs = app_state.fs.clone();
         let fake_fs = fs.as_fake();
@@ -8878,8 +8975,21 @@ mod tests {
         });
     }
 
+    /// Exercise session restoration independently of the default project chooser.
+    fn enable_session_restore(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.restore_on_startup =
+                        Some(settings::RestoreOnStartupBehavior::LastSession);
+                });
+            })
+        });
+    }
+
     async fn init_startup_test(cx: &mut TestAppContext) -> Arc<AppState> {
         let app_state = init_test(cx);
+        enable_session_restore(cx);
         cx.update(|cx| db::kvp::KeyValueStore::global(cx))
             .write_kvp(onboarding::FIRST_OPEN.to_owned(), "false".to_owned())
             .await

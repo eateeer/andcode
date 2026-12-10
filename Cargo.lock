@@ -193,6 +193,7 @@ dependencies = [
  "futures 0.3.34",
  "gpui",
  "language",
+ "menu",
  "project",
  "proto",
  "smallvec",
@@ -9741,9 +9742,11 @@ dependencies = [
  "project",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tracing",
  "util",
+ "walkdir",
  "ztracing",
 ]
 
@@ -14588,6 +14591,7 @@ dependencies = [
  "url",
  "usvg",
  "util",
+ "walkdir",
  "watch",
  "wax",
  "which",
@@ -23199,7 +23203,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.33.0"
+version = "0.0.1"
 dependencies = [
  "acp_thread",
  "acp_tools",

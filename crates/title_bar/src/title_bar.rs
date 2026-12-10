@@ -245,13 +245,21 @@ impl Render for TitleBar {
             }
         }
 
-        let tool_bar = self.workspace.upgrade().and_then(|workspace| {
-            workspace
-                .read(cx)
-                .tool_rail_layout
-                .read(cx)
-                .as_ref()
-                .map(|layout| layout.title_bar.clone())
+        let workspace = self.workspace.upgrade();
+        let layout = workspace
+            .as_ref()
+            .and_then(|workspace| workspace.read(cx).tool_rail_layout.read(cx).as_ref());
+        let tool_bar = layout.map(|layout| layout.title_bar.clone());
+        let studio_name = layout
+            .and_then(|layout| layout.project_title.as_ref())
+            .map(|(_, name)| name.clone());
+        let project_accent = layout.and_then(|layout| {
+            let accent = layout.project_accent?;
+            match cx.theme().name.as_ref() {
+                "Studio Light" => Some(accent.light),
+                "Studio Dark" => Some(accent.dark),
+                _ => None,
+            }
         });
         let android_layout = tool_bar.is_some();
         let title_bar_settings = *TitleBarSettings::get_global(cx);
@@ -333,6 +341,8 @@ impl Render for TitleBar {
                 }
             }
         }
+
+        let project_name = studio_name.or(project_name);
 
         children.push(
             h_flex()
@@ -442,6 +452,7 @@ impl Render for TitleBar {
         if show_menus {
             self.platform_titlebar.update(cx, |this, _| {
                 this.set_button_layout(button_layout);
+                this.set_project_accent(project_accent);
                 this.set_children(
                     self.application_menu
                         .clone()
@@ -470,6 +481,7 @@ impl Render for TitleBar {
         } else {
             self.platform_titlebar.update(cx, |this, _| {
                 this.set_button_layout(button_layout);
+                this.set_project_accent(project_accent);
                 this.set_children(children);
             });
             self.platform_titlebar.clone().into_any_element()

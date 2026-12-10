@@ -1252,20 +1252,29 @@ impl LanguageServer {
             response_handlers.lock().take();
             Self::notify_internal::<notification::Exit>(&outbound_tx, ()).ok();
             outbound_tx.close();
-            if !shutdown_timed_out {
+            let drained = if !shutdown_timed_out {
                 select! {
-                    _ = output_done.recv().fuse() => {},
+                    _ = output_done.recv().fuse() => true,
                     _ = timer => {
                         log::info!("timeout draining output for language server {name} (id {server_id}) during shutdown");
+                        false
                     },
+                }
+            } else {
+                false
+            };
+            let child = server.lock().take();
+            if let Some(mut child) = child {
+                // Servers such as JDT LS persist their Gradle model while handling exit.
+                let exited = drained && select! {
+                    result = child.status().fuse() => result.log_err().is_some(),
+                    _ = timer => false,
+                };
+                if !exited && let Err(error) = child.kill() {
+                    log::warn!("failed to kill language server {name} (id {server_id}): {error}");
                 }
             }
             drop(tasks);
-            if let Some(mut child) = server.lock().take()
-                && let Err(error) = child.kill()
-            {
-                log::warn!("failed to kill language server {name} (id {server_id}): {error}");
-            }
             log::debug!("language server shutdown finished");
             Some(())
         })

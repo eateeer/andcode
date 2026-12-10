@@ -780,13 +780,16 @@ impl Item for Editor {
                     let buffer_id = buffer.remote_id();
                     let project = self.project()?.read(cx);
                     let entry = project.entry_for_path(&path, cx)?;
+                    // Ignored files normally have no entry in the Git status index.
                     let status = project
                         .git_store()
                         .read(cx)
-                        .display_status_for_buffer_id(buffer_id, cx)?;
+                        .display_status_for_buffer_id(buffer_id, cx)
+                        .map(|status| status.summary())
+                        .unwrap_or_default();
 
                     Some(entry_git_aware_label_color(
-                        status.summary(),
+                        status,
                         entry.is_ignored,
                         params.selected,
                     ))

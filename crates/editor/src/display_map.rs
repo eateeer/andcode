@@ -182,6 +182,8 @@ pub enum HighlightKey {
     SearchWithinRange,
     SelectedTextHighlight,
     SyntaxTreeView(usize),
+    /// Fades declaration names whose reference lookup returned no locations.
+    UnusedDeclaration,
     VimExchange,
 }
 

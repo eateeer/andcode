@@ -1,0 +1,200 @@
+import java.nio.file.Files
+import java.security.MessageDigest
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.artifacts.result.ResolvedDependencyResult
+import org.gradle.plugins.ide.eclipse.model.Library
+import org.gradle.plugins.ide.eclipse.model.internal.FileReferenceFactory
+import org.gradle.plugins.ide.eclipse.model.Output
+import org.gradle.plugins.ide.eclipse.model.SourceFolder
+
+// Only Gradle imports launched by AndCode's bundled JDT LS receive this cache directory.
+def cache = System.getenv('ANDCODE_JDT_MODEL_V5')
+if (!cache) return
+
+// Register before AGP finalizes its DSL. Keep the public components until Eclipse is configured.
+def variantsByProject = [:]
+gradle.beforeProject { project ->
+    ['com.android.application', 'com.android.library'].each { plugin ->
+        project.pluginManager.withPlugin(plugin) {
+            def variants = variantsByProject[project] = []
+            def android = project.extensions.getByName('androidComponents')
+            android.onVariants(android.selector().all()) { variant -> variants.add(variant) }
+        }
+    }
+}
+
+// The public variant API exposes source roots, but javac also sees generated inputs and Kotlin binaries.
+def javaCompiler(project, component) {
+    project.tasks.named("compile${component.name.capitalize()}JavaWithJavac").get()
+}
+
+// AGP 8.2 exposes the debuggable flag on the build type; newer plugins expose it on the component.
+def isDebuggable(project, variant) {
+    variant.hasProperty('debuggable') ? variant.debuggable : project.android.buildTypes.getByName(variant.buildType).debuggable
+}
+
+// Match library variants using Gradle's resolved attributes (including build type and flavor fallbacks).
+def resolvedLibraryVariants(appVariant) {
+    def result = [:]
+    appVariant.compileConfiguration.incoming.resolutionResult.allDependencies.each { dependency ->
+        if (dependency instanceof ResolvedDependencyResult &&
+            dependency.selected.id instanceof ProjectComponentIdentifier &&
+            dependency.selected.id.build.buildPath == ':') {
+            result[dependency.selected.id.projectPath] = dependency.resolvedVariant.attributes
+        }
+    }
+    result
+}
+
+def configureAndroidClasspath(project, eclipse, variant) {
+    def components = [(variant): 'bin/main']
+    // Host/device maps were introduced after the original unitTest/androidTest components.
+    def hostTests = variant.hasProperty('hostTests') ? variant.hostTests.values() : [variant.unitTest]
+    def deviceTests = variant.hasProperty('deviceTests') ? variant.deviceTests.values() : [variant.androidTest]
+    hostTests.findAll().each { components[it] = 'bin/test' }
+    deviceTests.findAll().each { components[it] = 'bin/androidTest' }
+    def mainCompile = javaCompiler(project, variant)
+    eclipse.synchronizationTasks(mainCompile.taskDependencies.getDependencies(mainCompile))
+    eclipse.classpath.file.whenMerged { classpath ->
+        def sources = [:]
+        def libraries = [:]
+        def mainJavaPaths = new HashSet<String>()
+        def testExclusions = [:].withDefault { [] }
+        def buildRoot = project.layout.buildDirectory.get().asFile.toPath()
+        def existing = classpath.entries.findAll { it instanceof Library }
+            .collectEntries { [(it.library.file): it] }
+        def references = new FileReferenceFactory()
+
+        // Android platform types take precedence over dependencies that also ship platform stubs.
+        def bootClasspath = project.androidComponents.sdkComponents.bootClasspath.get().collect { it.asFile }
+        bootClasspath.each { libraries[it] = false }
+        components.each { component, output ->
+            def javac = javaCompiler(project, component)
+            def test = component != variant
+            // Query static roots independently; an unbuilt test generator's output provider cannot be read yet.
+            def java = component.sources.java
+            if (java?.hasProperty('static')) {
+                java.getStatic().get().each { directory -> sources.putIfAbsent(directory.asFile, output) }
+            }
+            // Generated roots can be nested and can use AGP-specific names (including gp/debug).
+            // FileTree's relative path gives the actual root without guessing its layout.
+            javac.source.visit { item ->
+                if (!item.directory && item.name.endsWith('.java')) {
+                    def root = item.file
+                    item.relativePath.segments.each { root = root.parentFile }
+                    sources.putIfAbsent(root, output)
+                    def relativePath = item.relativePath.pathString
+                    if (!test) mainJavaPaths.add(relativePath)
+                    // Eclipse uses one Java namespace for main and tests. Data binding regenerates
+                    // some main classes for instrumentation; keep the main definition in that case.
+                    else if (root.toPath().startsWith(buildRoot) && mainJavaPaths.contains(relativePath)) {
+                        testExclusions[root].add(relativePath)
+                    }
+                }
+            }
+            javac.classpath.files.each { file ->
+                if (file.exists()) libraries.putIfAbsent(file, test)
+            }
+        }
+
+        def sourceEntries = classpath.entries.findAll { it instanceof SourceFolder }
+            .collectEntries { [(project.file(it.path)): it] }
+        classpath.entries.removeAll { it instanceof Library || it instanceof SourceFolder }
+        sources.each { dir, output ->
+            if (dir.isDirectory() && dir.toPath().startsWith(project.projectDir.toPath())) {
+                def source = sourceEntries[dir] ?: new SourceFolder(project.relativePath(dir), output)
+                // AGP compiles Kotlin separately. Eclipse would copy mixed-in Kotlin sources as resources.
+                source.includes = ['**/*.java']
+                if (testExclusions.containsKey(dir)) source.excludes = source.excludes + testExclusions[dir]
+                source.output = output
+                if (output != 'bin/main') source.entryAttributes['test'] = 'true'
+                classpath.entries.add(source)
+            }
+        }
+        libraries.each { file, test ->
+            def library = existing[file] ?: new Library(references.fromFile(file))
+            // Buildship places project references before external jars unless a library is
+            // exported. Keep Android's boot classes ahead of projects containing SDK stubs.
+            if (bootClasspath.contains(file)) library.exported = true
+            if (test) library.entryAttributes['test'] = 'true'
+            else library.entryAttributes.remove('test')
+            classpath.entries.add(library)
+        }
+    }
+}
+
+// JDT LS's Android importer adds bin/main, bin/test and bin/androidTest in afterEvaluate.
+// Register the final classpath transformation after those callbacks have run.
+gradle.projectsEvaluated {
+    def selectedModule = System.getenv('ANDCODE_JDT_MODULE')
+    def selectedName = System.getenv('ANDCODE_JDT_VARIANT')
+    def applications = variantsByProject.findAll { project, variants ->
+        project.plugins.hasPlugin('com.android.application')
+    }
+    def app = applications.find { project, variants -> project.path == selectedModule }?.value?.find { it.name == selectedName }
+    if (!app) {
+        // Before the first toolbar sync, use its ordering: debuggable, :app, module path, variant name.
+        def candidates = applications.collectMany { project, variants ->
+            variants.collect { [path: project.path, debuggable: isDebuggable(project, it), variant: it] }
+        }
+        app = candidates.min { a, b ->
+            (b.debuggable <=> a.debuggable) ?: ((b.path == ':app') <=> (a.path == ':app')) ?:
+                (a.path <=> b.path) ?: (a.variant.name <=> b.variant.name)
+        }?.variant
+    }
+    def resolved = [:]
+    // Gradle 9 requires the owning project's lock when resolving its compile configuration.
+    gradle.rootProject.allprojects { project ->
+        if (app && applications[project]?.contains(app)) resolved = resolvedLibraryVariants(app)
+    }
+    gradle.rootProject.allprojects { project ->
+        project.pluginManager.withPlugin('eclipse') {
+            def eclipse = project.extensions.getByName('eclipse')
+            def variants = variantsByProject[project] ?: []
+            def attributes = resolved[project.path]
+            def variant = attributes ? variants.find { candidate ->
+                attributes.keySet().every { key ->
+                    def value = attributes.getAttribute(key).toString()
+                    if (key.name == 'com.android.build.api.attributes.BuildTypeAttr') return candidate.buildType == value
+                    if (key.name.startsWith('com.android.build.api.attributes.ProductFlavor:')) {
+                        return candidate.productFlavors.any { it.first == key.name.split(':', 2)[1] && it.second == value }
+                    }
+                    true
+                }
+            } : null
+            variant = variant ?: variants.find { it.name == app?.name } ?:
+                variants.findAll { it.buildType == app?.buildType }.min { it.name } ?:
+                variants.findAll { isDebuggable(project, it) }.min { it.name } ?:
+                variants.min { it.name }
+            if (variant) configureAndroidClasspath(project, eclipse, variant)
+            def moduleKey = MessageDigest.getInstance('SHA-256')
+                .digest(project.projectDir.canonicalPath.getBytes('UTF-8')).encodeHex().toString()
+            def target = new File(cache, moduleKey)
+            Files.createDirectories(target.toPath())
+
+            // Eclipse needs a project-relative output path. A workspace link lives only in its metadata.
+            def link = '.andcode-jdt-output'
+            while (project.file(link).exists() || eclipse.project.linkedResources.any { it.name == link }) {
+                link += '_'
+            }
+            eclipse.project.linkedResource(name: link, type: '2', location: target.absolutePath)
+            eclipse.classpath.file.whenMerged { classpath ->
+                classpath.entries.each { entry ->
+                    if (entry instanceof Output || entry instanceof SourceFolder) {
+                        def output = entry instanceof Output ? entry.path : entry.output
+                        if (output == 'bin' || output?.startsWith('bin/')) {
+                            def redirected = link + output.substring(3)
+                            if (entry instanceof Output) entry.path = redirected
+                            else entry.output = redirected
+                        }
+                    }
+                }
+            }
+            // Buildship also obtains the default output separately from the merged classpath.
+            def output = project.relativePath(eclipse.classpath.defaultOutputDir)
+            if (output == 'bin' || output.startsWith('bin/')) {
+                eclipse.classpath.defaultOutputDir = project.file(link + output.substring(3))
+            }
+        }
+    }
+}

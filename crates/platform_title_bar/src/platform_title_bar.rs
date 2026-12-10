@@ -75,6 +75,8 @@ pub struct PlatformTitleBar {
     platform_style: PlatformStyle,
     children: SmallVec<[AnyElement; 2]>,
     should_move: bool,
+    /// Optional project tint supplied by the workspace title bar.
+    project_accent: Option<Hsla>,
     system_window_tabs: Option<Entity<SystemWindowTabs>>,
     button_layout: Option<WindowButtonLayout>,
     multi_workspace: Option<WeakEntity<MultiWorkspace>>,
@@ -90,6 +92,7 @@ impl PlatformTitleBar {
             platform_style,
             children: SmallVec::new(),
             should_move: false,
+            project_accent: None,
             system_window_tabs,
             button_layout: None,
             multi_workspace: None,
@@ -120,6 +123,11 @@ impl PlatformTitleBar {
         } else {
             cx.theme().colors().title_bar_background
         }
+    }
+
+    /// Keep the platform drag region and native window controls over the same gradient.
+    pub fn set_project_accent(&mut self, accent: Option<Hsla>) {
+        self.project_accent = accent;
     }
 
     pub fn set_children<T>(&mut self, children: T)
@@ -334,6 +342,13 @@ impl Render for PlatformTitleBar {
                     .border_color(titlebar_color),
             })
             .bg(titlebar_color)
+            .when_some(self.project_accent, |bar, accent| {
+                bar.bg(gpui::linear_gradient(
+                    90.,
+                    gpui::linear_color_stop(titlebar_color.blend(accent), 0.06),
+                    gpui::linear_color_stop(titlebar_color, 0.48),
+                ))
+            })
             .content_stretch()
             .child(
                 div()

@@ -188,6 +188,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     });
 
     let android_preview = std::env::args().any(|arg| arg == "--android-layout");
+    let studio_dark = android_preview && std::env::args().any(|arg| arg == "--studio-dark");
 
     // Initialize all Zed subsystems
     cx.update(|cx| {
@@ -279,8 +280,8 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         cx.update(|cx| {
             // Exercise the ordinary macOS profile and defaults instead of forcing the preview theme.
             anyhow::ensure!(paths::config_dir() == &paths::home_dir().join(".config/zedroid"));
-            let settings = theme_settings::ThemeSettings::get_global(cx);
             anyhow::ensure!(theme::GlobalTheme::theme(cx).name.as_ref() == "Studio Light");
+            let settings = theme_settings::ThemeSettings::get_global(cx);
             anyhow::ensure!(settings.ui_font.family.as_ref() == "Inter");
             let base = settings.ui_font_size(cx);
             anyhow::ensure!(base == px(14.0));
@@ -297,6 +298,47 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
             project_path.join("build.gradle.kts"),
             "plugins {\n    id(\"com.android.application\")\n}\n\nandroid {\n    namespace = \"com.example.preview\"\n    compileSdk = 35\n}\n",
         )?;
+        if studio_dark {
+            // Only the explicit exclusion and the Gradle output should receive a row tint.
+            for directory in [
+                ".idea/modules",
+                ".excluded",
+                ".ignored",
+                "build/generated",
+                "src",
+            ] {
+                std::fs::create_dir_all(project_path.join(directory))?;
+            }
+            std::fs::write(
+                project_path.join(".gitignore"),
+                ".excluded/\n.ignored/\nbuild/\n",
+            )?;
+            std::fs::write(
+                project_path.join(".idea/modules.xml"),
+                r#"<project><module filepath="$PROJECT_DIR$/.idea/modules/preview.iml"/></project>"#,
+            )?;
+            std::fs::write(
+                project_path.join(".idea/modules/preview.iml"),
+                r#"<module><content><excludeFolder url="file://$MODULE_DIR$/../../.excluded"/></content></module>"#,
+            )?;
+            std::fs::write(
+                project_path.join(".idea/workspace.xml"),
+                r#"<project><component name="ProjectColorInfo">{"associatedIndex":6}</component></project>"#,
+            )?;
+            // Overflow both axes so the Studio previews exercise both scrollbar thumbs.
+            let modules: Vec<_> = (1..=96).map(|index| format!("Module{index}")).collect();
+            let declarations: String = modules
+                .iter()
+                .map(|module| format!("    object {module} {{}}\n"))
+                .collect();
+            std::fs::write(
+                project_path.join("build/generated/NetInitializer.kt"),
+                format!(
+                    "package com.example.preview\n\nclass NetInitializer {{\n    val modules = listOf({})\n\n{declarations}}}\n",
+                    modules.join(", ")
+                ),
+            )?;
+        }
         if std::env::args().any(|arg| arg == "--search-icons") {
             let source = project_path.join("player/src/main/java/com/example/player/ui/detail");
             std::fs::create_dir_all(&source)?;
@@ -405,7 +447,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 
     cx.run_until_parked();
 
-    let editor_path = if std::env::args().any(|arg| arg == "--search-icons") {
+    let editor_path = if studio_dark {
+        "build/generated/NetInitializer.kt"
+    } else if std::env::args().any(|arg| arg == "--search-icons") {
         "player/src/main/java/com/example/player/ui/detail/PlayerController.kt"
     } else if android_preview {
         "build.gradle.kts"
@@ -858,6 +902,58 @@ fn android_layout_preview(
         draw_workspace(cx)?;
         cx.capture_screenshot(window_handle)?
             .save(output.join(format!("android-layout-{name}.png")))?;
+    }
+    if std::env::args().any(|arg| arg == "--studio-dark") {
+        cx.dispatch_action(window_handle, ToggleDeviceExplorer);
+        cx.update_window(window_handle, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let layout = workspace
+                    .tool_rail_layout
+                    .read(cx)
+                    .as_ref()
+                    .context("Missing Studio layout")?;
+                let root = workspace
+                    .project()
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .next()
+                    .context("Missing fixture worktree")?
+                    .read(cx)
+                    .abs_path();
+                anyhow::ensure!(layout.is_excluded(&root.join(".excluded")));
+                anyhow::ensure!(
+                    layout.is_excluded(&root.join("build/generated/NetInitializer.kt"))
+                );
+                anyhow::ensure!(!layout.is_excluded(&root.join(".ignored")));
+                let accent = layout
+                    .project_accent
+                    .context("Missing Studio project color")?;
+                anyhow::ensure!(accent.light == gpui::rgb(0xe9dbf0).into());
+                anyhow::ensure!(
+                    accent.dark == gpui::Hsla::from(gpui::rgb(0x633d75)).opacity(0.55)
+                );
+                workspace.open_panel::<ProjectPanel>(window, cx);
+                workspace.focus_center_pane(window, cx);
+                anyhow::Ok(())
+            })
+        })??;
+        // Window initialization applies the system appearance. Select Dark after it settles.
+        cx.update(|cx| {
+            let dark = theme::ThemeRegistry::global(cx).get("Studio Dark")?;
+            theme::GlobalTheme::update_theme(cx, dark);
+            cx.refresh_windows();
+            anyhow::Ok(())
+        })?;
+        draw_workspace(cx)?;
+        // The first dark frame requests the dark SVG variants. Draw again after they load.
+        cx.advance_clock(Duration::from_millis(100));
+        draw_workspace(cx)?;
+        let screenshot = cx.capture_screenshot(window_handle)?;
+        screenshot.save(output.join("android-studio-dark.png"))?;
+        anyhow::ensure!(
+            screenshot.pixels().any(|pixel| pixel.0 == [0x28, 0x1e, 0x1b, 0xff]),
+            "The dark excluded-file background was not rendered"
+        );
     }
     if let Some(query) = std::env::args().find_map(|arg| arg.strip_prefix("--logcat-filter=").map(str::to_owned)) {
         cx.simulate_input(window_handle, &query);

@@ -1,14 +1,17 @@
+mod processes_popover;
+
 use auto_update::DismissMessage;
 use editor::Editor;
 use extension_host::{ExtensionOperation, ExtensionStore};
 use futures::StreamExt;
 use gpui::{
     App, Context, Entity, EventEmitter, InteractiveElement as _, ParentElement as _, Render,
-    SharedString, Styled, Task, Window, actions,
+    SharedString, Task, Window, actions,
 };
 use language::{
     BinaryStatus, LanguageServerId, LanguageServerName, LanguageServerStatusUpdate, ServerHealth,
 };
+use processes_popover::ProcessesPopover;
 use project::{
     LanguageServerProgress, LspStoreEvent, ProgressToken, Project, ProjectEnvironmentEvent,
     git_store::{GitStoreEvent, Repository},
@@ -21,7 +24,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use ui::{ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
+use ui::{PopoverMenu, Tooltip, prelude::*};
 use util::truncate_and_trailoff;
 use workspace::{StatusItemView, Workspace, item::ItemHandle};
 
@@ -46,7 +49,6 @@ pub enum Event {
 pub struct ActivityIndicator {
     statuses: Vec<ServerStatus>,
     project: Entity<Project>,
-    context_menu_handle: PopoverMenuHandle<ContextMenu>,
     fs_jobs: Vec<fs::JobInfo>,
     deferred_scan_message: DeferredScanMessage,
 }
@@ -74,7 +76,21 @@ struct PendingWork<'a> {
     progress: &'a LanguageServerProgress,
 }
 
+impl PendingWork<'_> {
+    /// Some servers omit the title or send an empty one during startup.
+    fn title(&self) -> String {
+        self.progress
+            .title
+            .as_ref()
+            .filter(|title| !title.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| self.progress_token.to_string())
+    }
+}
+
 enum ActivityIcon {
+    /// Only language server progress has a process list to expand.
+    LanguageServerWork,
     LoadingSpinner,
     Icon(IconName),
 }
@@ -193,6 +209,8 @@ impl ActivityIndicator {
                                 .push(ServerStatus { name, status });
                         }
                         cx.notify()
+                    } else if matches!(event, LspStoreEvent::LanguageServerRemoved(_)) {
+                        cx.notify();
                     }
                 },
             )
@@ -232,7 +250,6 @@ impl ActivityIndicator {
             let mut this = Self {
                 statuses: Vec::new(),
                 project: project.clone(),
-                context_menu_handle: PopoverMenuHandle::default(),
                 fs_jobs: Vec::new(),
                 deferred_scan_message: DeferredScanMessage::default(),
             };
@@ -407,13 +424,9 @@ impl ActivityIndicator {
         // Show any language server has pending activity.
         {
             let mut pending_work = self.pending_language_server_work(cx);
-            if let Some(PendingWork {
-                progress_token,
-                progress,
-                ..
-            }) = pending_work.next()
-            {
-                let mut message = progress.title.clone().unwrap_or(progress_token.to_string());
+            if let Some(work) = pending_work.next() {
+                let mut message = work.title();
+                let progress = work.progress;
 
                 if let Some(percentage) = progress.percentage {
                     write!(&mut message, " ({}%)", percentage).unwrap();
@@ -430,10 +443,10 @@ impl ActivityIndicator {
                 }
 
                 return Some(Content {
-                    icon: ActivityIcon::LoadingSpinner,
+                    icon: ActivityIcon::LanguageServerWork,
                     message,
                     on_click: None,
-                    tooltip_message: None,
+                    tooltip_message: Some("Show processes".into()),
                 });
             }
         }
@@ -736,6 +749,7 @@ impl Render for ActivityIndicator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let result = h_flex()
             .id("activity-indicator")
+            .debug_selector(|| "activity-indicator".into())
             .on_action(cx.listener(Self::show_error_message))
             .on_action(cx.listener(Self::dismiss_message));
 
@@ -745,7 +759,7 @@ impl Render for ActivityIndicator {
 
         let activity_indicator = cx.entity().downgrade();
         let truncate_content = content.message.len() > MAX_MESSAGE_LEN;
-        let has_click_handler = content.on_click.is_some();
+        let shows_processes = matches!(content.icon, ActivityIcon::LanguageServerWork);
 
         result.child(
             PopoverMenu::new("activity-indicator-popover")
@@ -760,7 +774,9 @@ impl Render for ActivityIndicator {
                     .label_size(LabelSize::Small)
                     .tab_index(0isize)
                     .map(|this| match content.icon {
-                        ActivityIcon::LoadingSpinner => this.loading(true),
+                        ActivityIcon::LanguageServerWork | ActivityIcon::LoadingSpinner => {
+                            this.loading(true)
+                        }
                         ActivityIcon::Icon(icon_name) => this.start_icon(
                             Icon::new(icon_name)
                                 .size(IconSize::Small)
@@ -783,69 +799,10 @@ impl Render for ActivityIndicator {
                     }),
                 )
                 .anchor(gpui::Anchor::BottomLeft)
-                .when(!has_click_handler, |this| {
-                    this.menu(move |window, cx| {
-                        let strong_this = activity_indicator.upgrade()?;
-                        let mut has_cancellable_work = false;
-                        let menu = ContextMenu::build(window, cx, |mut menu, _, cx| {
-                            for work in strong_this.read(cx).pending_language_server_work(cx) {
-                                let activity_indicator = activity_indicator.clone();
-                                let mut title = work
-                                    .progress
-                                    .title
-                                    .clone()
-                                    .unwrap_or(work.progress_token.to_string());
-
-                                if work.progress.is_cancellable {
-                                    has_cancellable_work = true;
-                                    let language_server_id = work.language_server_id;
-                                    let token = work.progress_token.clone();
-                                    let title = SharedString::from(format!("Cancel {title}"));
-                                    menu = menu.custom_entry(
-                                        move |_, _| {
-                                            h_flex()
-                                                .w_full()
-                                                .gap_1()
-                                                .child(
-                                                    Icon::new(IconName::Close)
-                                                        .color(Color::Muted)
-                                                        .size(IconSize::Small),
-                                                )
-                                                .child(Label::new(title.clone()))
-                                                .into_any_element()
-                                        },
-                                        move |_, cx| {
-                                            let token = token.clone();
-                                            activity_indicator
-                                                .update(cx, |activity_indicator, cx| {
-                                                    activity_indicator.project.update(
-                                                        cx,
-                                                        |project, cx| {
-                                                            project.cancel_language_server_work(
-                                                                language_server_id,
-                                                                Some(token),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    );
-                                                    activity_indicator.context_menu_handle.hide(cx);
-                                                    cx.notify();
-                                                })
-                                                .ok();
-                                        },
-                                    );
-                                } else {
-                                    if let Some(progress_message) = work.progress.message.as_ref() {
-                                        title.push_str(": ");
-                                        title.push_str(progress_message);
-                                    }
-
-                                    menu = menu.label(title);
-                                }
-                            }
-                            menu
-                        });
-                        has_cancellable_work.then_some(menu)
+                .when(shows_processes, |this| {
+                    this.menu(move |_, cx| {
+                        let indicator = activity_indicator.upgrade()?;
+                        Some(cx.new(|cx| ProcessesPopover::new(indicator, cx)))
                     })
                 }),
         )

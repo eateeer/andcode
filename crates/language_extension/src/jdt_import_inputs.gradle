@@ -1,0 +1,57 @@
+// Only record inputs for the Eclipse model requested by this AndCode process.
+def manifest = System.getenv('ANDCODE_JDT_IMPORT_INPUTS')
+if (!manifest) return
+
+def modelRequested = false
+def started = System.currentTimeMillis()
+gradle.projectsEvaluated {
+    def root = gradle.rootProject
+    if (root.projectDir.canonicalPath != System.getenv('ANDCODE_JDT_IMPORT_ROOT')) return
+    root.allprojects { project ->
+        project.plugins.withId('eclipse') {
+            project.extensions.getByName('eclipse').classpath.file.whenMerged { modelRequested = true }
+        }
+    }
+}
+gradle.buildFinished { result ->
+    if (!modelRequested) return
+    def target = new File(manifest).toPath()
+    if (result.failure) {
+        java.nio.file.Files.deleteIfExists(target)
+        return
+    }
+    def root = gradle.rootProject
+    def inputs = [:]
+    def files = new LinkedHashSet<File>()
+    root.allprojects { project ->
+        files.add(project.buildFile)
+        ['build.gradle', 'build.gradle.kts', 'gradle.properties'].each { files.add(project.file(it)) }
+    }
+    ['settings.gradle', 'settings.gradle.kts', 'local.properties', 'gradle/libs.versions.toml',
+     'gradle/wrapper/gradle-wrapper.properties', 'gradle.lockfile'].each { files.add(root.file(it)) }
+    files.add(new File(gradle.gradleUserHomeDir, 'gradle.properties'))
+    // Include convention plugins and applied Gradle scripts without reading application sources.
+    files.addAll(root.fileTree(root.projectDir) {
+        include '**/*.gradle', '**/*.gradle.kts', '**/*.toml', '**/gradle.lockfile', '**/gradle.properties',
+                '**/gradle-wrapper.properties',
+                '**/buildSrc/src/**', '**/build-logic/src/**'
+        exclude '**/.git/**', '**/.gradle/**', '**/build/**', '**/node_modules/**'
+    }.files)
+    for (file in files) {
+        // An edit during import may already differ from the configuration Gradle evaluated.
+        if (file.lastModified() >= started) {
+            java.nio.file.Files.deleteIfExists(target)
+            return
+        }
+        inputs[file.absolutePath] = file.isFile() ?
+            java.security.MessageDigest.getInstance('SHA-256').digest(file.bytes).encodeHex().toString() : null
+    }
+    def tmp = java.nio.file.Files.createTempFile(target.parent, 'gradle-inputs-', '.tmp')
+    try {
+        java.nio.file.Files.writeString(tmp, groovy.json.JsonOutput.toJson(inputs))
+        java.nio.file.Files.move(tmp, target, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        java.nio.file.Files.deleteIfExists(tmp)
+    }
+}

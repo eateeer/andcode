@@ -1,4 +1,6 @@
 mod extension_lsp_adapter;
+mod jdt_import_cache;
+pub use extension_lsp_adapter::select_android_jdt_variant;
 
 use std::path::PathBuf;
 use std::sync::Arc;

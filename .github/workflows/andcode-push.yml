@@ -1,0 +1,24 @@
+name: Andcode compile check
+
+on:
+  push:
+    branches: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: ${{ !github.event.deleted }}
+    runs-on: macos-26
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Compile the macOS application
+        run: |
+          xcodebuild -downloadComponent MetalToolchain
+          cargo build --locked -p zed --bin zed

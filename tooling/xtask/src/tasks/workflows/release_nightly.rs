@@ -73,13 +73,14 @@ pub fn release_nightly() -> Workflow {
     named::workflow()
         .with_minimal_permissions()
         .on(Event::default()
-            // Fire twice a day at 02:00 and 14:00 UTC
-            .schedule([Schedule::new("0 2,14 * * *")])
+            // Separate events identify the intended branch even when GitHub delays a run.
+            .schedule([Schedule::new("0 2 * * *"), Schedule::new("0 14 * * *")])
             .workflow_dispatch(WorkflowDispatch::default()))
         .concurrency(
             Concurrency::default()
                 .group("release-nightly")
-                .cancel_in_progress(true),
+                // A manual run can overlap the schedule while a release is being published.
+                .cancel_in_progress(false),
         )
         .add_env(("CARGO_TERM_COLOR", "always"))
         .add_env(("RUST_BACKTRACE", "1"))
@@ -106,10 +107,28 @@ pub fn release_nightly() -> Workflow {
 fn check_nightly_tag() -> (NamedJob, vars::JobOutput) {
     let step = named::bash(indoc::indoc! {r#"
         if [[ "$GITHUB_REPOSITORY" == eateeer/andcode ]]; then
-            NIGHTLY_SHA=$(git ls-remote --refs origin "refs/tags/nightly-$GITHUB_SHA" | cut -f1)
-        else
-            NIGHTLY_SHA=$(git rev-parse "nightly" 2>/dev/null || echo "")
+            case "$NIGHTLY_SCHEDULE" in
+                '0 2 * * *') branch=main ;;
+                '0 14 * * *') branch=dev ;;
+                '') branch='' ;; # A manual run uses the revision selected in Actions.
+                *) echo "Unknown nightly schedule: $NIGHTLY_SCHEDULE" >&2; exit 1 ;;
+            esac
+            revision=$GITHUB_SHA
+            if [[ -n "$branch" ]]; then
+                revision=$(gh api "repos/$GITHUB_REPOSITORY/branches/$branch" --jq .commit.sha)
+            fi
+            [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
+            version=$(bash script/andcode-nightly-version "$revision")
+            if [[ "$version" == published ]]; then
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+            else
+                echo "skip=false" >> "$GITHUB_OUTPUT"
+                echo "version=$version" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
         fi
+        NIGHTLY_SHA=$(git rev-parse "nightly" 2>/dev/null || echo "")
         if [ "$NIGHTLY_SHA" = "$GITHUB_SHA" ]; then
             echo "Nightly tag already points to current commit. Skipping."
             echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -117,7 +136,9 @@ fn check_nightly_tag() -> (NamedJob, vars::JobOutput) {
             echo "skip=false" >> "$GITHUB_OUTPUT"
         fi
     "#})
-    .id("check");
+    .id("check")
+    .add_env(("NIGHTLY_SCHEDULE", "${{ github.event.schedule }}"))
+    .add_env(("GH_TOKEN", vars::GITHUB_TOKEN));
 
     let skip_output = vars::StepOutput::new(&step, "skip");
 
@@ -127,7 +148,17 @@ fn check_nightly_tag() -> (NamedJob, vars::JobOutput) {
         )))
         .runs_on("ubuntu-latest")
         .timeout_minutes(5u32)
-        .outputs([("skip".to_owned(), skip_output.to_string())])
+        .outputs([
+            ("skip".to_owned(), skip_output.to_string()),
+            (
+                "revision".to_owned(),
+                vars::StepOutput::new(&step, "revision").to_string(),
+            ),
+            (
+                "version".to_owned(),
+                vars::StepOutput::new(&step, "version").to_string(),
+            ),
+        ])
         .add_step(steps::checkout_repo().with_fetch_tags())
         .add_step(step);
 

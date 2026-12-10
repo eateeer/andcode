@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Only a published nightly consumes a version. Ignore unfinished drafts and older, unnumbered titles.
+gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+    jq -er --arg tag "nightly-$1" '
+        [.[][] | select(.draft == false and (.tag_name | startswith("nightly-")))] |
+        if any(.[]; .tag_name == $tag) then "published"
+        else
+            [.[].name | strings | capture("^Andcode Nightly 0\\.0\\.(?<n>[0-9]+)$").n | tonumber] |
+            "0.0.\((max // 0) + 1)"
+        end'

@@ -32,6 +32,7 @@ use lsp::{
     OneOf, RenameOptions, ServerCapabilities,
 };
 use serde_json::Value;
+use settings::Settings as _;
 
 use signature_help::{lsp_to_proto_signature, proto_to_lsp_signature};
 use std::{
@@ -5137,13 +5138,48 @@ impl LspCommand for GetCodeLens {
     async fn response_from_lsp(
         self,
         message: Option<Vec<lsp::CodeLens>>,
-        _lsp_store: Entity<LspStore>,
+        lsp_store: Entity<LspStore>,
         buffer: Entity<Buffer>,
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> anyhow::Result<Vec<CodeAction>> {
         let snapshot = buffer.read_with(&cx, |buffer, _| buffer.snapshot());
-        let code_lenses = message.unwrap_or_default();
+        let mut code_lenses = message.unwrap_or_default();
+        if snapshot
+            .language()
+            .is_some_and(|language| language.name().as_ref() == "Kotlin")
+        {
+            let source = lsp_store.read_with(&cx, |store, cx| {
+                let server = store.language_server_for_id(server_id)?;
+                let status = store.language_server_statuses.get(&server_id)?;
+                if status.name.0.as_ref() != "kotlin-lsp"
+                    || status
+                        .pending_work
+                        .values()
+                        .any(crate::lsp_store::kotlin_usage_lens::is_index_work)
+                {
+                    return None;
+                }
+                let path = snapshot.file()?.as_local()?.abs_path(cx);
+                let timeout = crate::ProjectSettings::get_global(cx)
+                    .global_lsp_settings
+                    .get_request_timeout();
+                Some((server, path, timeout))
+            });
+            if let Some((server, path, timeout)) = source {
+                // Keep run/debug lenses even if the Kotlin workspace is still importing.
+                if let Err(error) = crate::lsp_store::kotlin_usage_lens::append(
+                    &mut code_lenses,
+                    &server,
+                    &path,
+                    timeout,
+                )
+                .await
+                {
+                    log::debug!("Kotlin usage lenses unavailable: {error:#}");
+                }
+            }
+        }
 
         Ok(code_lenses
             .into_iter()

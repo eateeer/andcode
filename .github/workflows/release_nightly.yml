@@ -6,7 +6,8 @@ env:
   RUST_BACKTRACE: '1'
 on:
   schedule:
-  - cron: 0 2,14 * * *
+  - cron: 0 2 * * *
+  - cron: 0 14 * * *
   workflow_dispatch: {}
 permissions:
   contents: read
@@ -16,11 +17,18 @@ jobs:
     - check_nightly_tag
     if: github.repository == 'eateeer/andcode' && needs.check_nightly_tag.outputs.skip != 'true'
     runs-on: macos-26
+    env:
+      NIGHTLY_VERSION: ${{ needs.check_nightly_tag.outputs.version }}
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       with:
         clean: false
+        ref: ${{ needs.check_nightly_tag.outputs.revision }}
+    - name: release::andcode_macos::{closure#4}
+      run: |
+        sed -i '' "/^\[package\]$/,/^\[/s/^version = .*/version = \"$NIGHTLY_VERSION\"/" crates/zed/Cargo.toml
+        cargo update --workspace
     - name: release::andcode_macos
       run: xcodebuild -downloadComponent MetalToolchain
     - name: release::andcode_macos
@@ -29,6 +37,8 @@ jobs:
         ./script/bundle-mac aarch64-apple-darwin
       env:
         CHANNEL: nightly
+    - name: release::andcode_macos::{closure#5}
+      run: test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'target/aarch64-apple-darwin/release/dmg/Andcode Nightly.app/Contents/Info.plist')" = "$NIGHTLY_VERSION"
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
@@ -40,11 +50,18 @@ jobs:
     - check_nightly_tag
     if: github.repository == 'eateeer/andcode' && needs.check_nightly_tag.outputs.skip != 'true'
     runs-on: macos-26
+    env:
+      NIGHTLY_VERSION: ${{ needs.check_nightly_tag.outputs.version }}
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
       with:
         clean: false
+        ref: ${{ needs.check_nightly_tag.outputs.revision }}
+    - name: release::andcode_macos::{closure#4}
+      run: |
+        sed -i '' "/^\[package\]$/,/^\[/s/^version = .*/version = \"$NIGHTLY_VERSION\"/" crates/zed/Cargo.toml
+        cargo update --workspace
     - name: release::andcode_macos
       run: xcodebuild -downloadComponent MetalToolchain
     - name: release::andcode_macos
@@ -53,6 +70,8 @@ jobs:
         ./script/bundle-mac x86_64-apple-darwin
       env:
         CHANNEL: nightly
+    - name: release::andcode_macos::{closure#5}
+      run: test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' 'target/x86_64-apple-darwin/release/dmg/Andcode Nightly.app/Contents/Info.plist')" = "$NIGHTLY_VERSION"
     - name: run_bundling::upload_artifact
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
       with:
@@ -63,10 +82,18 @@ jobs:
     needs:
     - andcode_macos_aarch64
     - andcode_macos_x86_64
+    - check_nightly_tag
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      NIGHTLY_REVISION: ${{ needs.check_nightly_tag.outputs.revision }}
+      NIGHTLY_VERSION: ${{ needs.check_nightly_tag.outputs.version }}
     steps:
+    - name: steps::checkout_repo
+      uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+      with:
+        clean: false
     - name: release::download_workflow_artifacts
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
       with:
@@ -76,8 +103,15 @@ jobs:
         tag="$GITHUB_REF_NAME"
         flags=(--verify-tag)
         if [[ "$CHANNEL" == nightly ]]; then
-            tag="nightly-$GITHUB_SHA"
-            flags=(--target "$GITHUB_SHA" --prerelease)
+            # A failed-job retry can reuse artifacts built before a newer nightly was published.
+            current=$(bash script/andcode-nightly-version "$NIGHTLY_REVISION")
+            if [[ "$current" == published ]]; then exit 0; fi
+            if [[ "$current" != "$NIGHTLY_VERSION" ]]; then
+                echo "Nightly version changed. Re-run all jobs to rebuild the disk images." >&2
+                exit 1
+            fi
+            tag="nightly-$NIGHTLY_REVISION"
+            flags=(--target "$NIGHTLY_REVISION" --prerelease)
         elif [[ "$CHANNEL" == preview ]]; then
             flags+=(--prerelease)
         fi
@@ -91,7 +125,7 @@ jobs:
         fi
         gh release upload "$tag" "${assets[@]}" --clobber
         if [[ "$CHANNEL" == nightly ]]; then
-            gh release edit "$tag" --draft=false
+            gh release edit "$tag" --title "Andcode Nightly $NIGHTLY_VERSION" --draft=false
         fi
       env:
         CHANNEL: nightly
@@ -112,18 +146,41 @@ jobs:
       name: release_nightly::check_nightly_tag
       run: |
         if [[ "$GITHUB_REPOSITORY" == eateeer/andcode ]]; then
-            NIGHTLY_SHA=$(git ls-remote --refs origin "refs/tags/nightly-$GITHUB_SHA" | cut -f1)
-        else
-            NIGHTLY_SHA=$(git rev-parse "nightly" 2>/dev/null || echo "")
+            case "$NIGHTLY_SCHEDULE" in
+                '0 2 * * *') branch=main ;;
+                '0 14 * * *') branch=dev ;;
+                '') branch='' ;; # A manual run uses the revision selected in Actions.
+                *) echo "Unknown nightly schedule: $NIGHTLY_SCHEDULE" >&2; exit 1 ;;
+            esac
+            revision=$GITHUB_SHA
+            if [[ -n "$branch" ]]; then
+                revision=$(gh api "repos/$GITHUB_REPOSITORY/branches/$branch" --jq .commit.sha)
+            fi
+            [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
+            version=$(bash script/andcode-nightly-version "$revision")
+            if [[ "$version" == published ]]; then
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+            else
+                echo "skip=false" >> "$GITHUB_OUTPUT"
+                echo "version=$version" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
         fi
+        NIGHTLY_SHA=$(git rev-parse "nightly" 2>/dev/null || echo "")
         if [ "$NIGHTLY_SHA" = "$GITHUB_SHA" ]; then
             echo "Nightly tag already points to current commit. Skipping."
             echo "skip=true" >> "$GITHUB_OUTPUT"
         else
             echo "skip=false" >> "$GITHUB_OUTPUT"
         fi
+      env:
+        NIGHTLY_SCHEDULE: ${{ github.event.schedule }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     outputs:
       skip: ${{ steps.check.outputs.skip }}
+      revision: ${{ steps.check.outputs.revision }}
+      version: ${{ steps.check.outputs.version }}
     timeout-minutes: 5
   run_tests_linux:
     needs:
@@ -835,7 +892,7 @@ jobs:
         SLACK_MESSAGE: '❌ ${{ github.workflow }} failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}'
 concurrency:
   group: release-nightly
-  cancel-in-progress: true
+  cancel-in-progress: false
 defaults:
   run:
     shell: bash -euxo pipefail {0}

@@ -94,7 +94,7 @@ pub struct SessionSettings {
     /// When trusted, project settings are synchronized automatically,
     /// language and MCP servers are downloaded and started automatically.
     ///
-    /// Default: false
+    /// Default: true
     pub trust_all_worktrees: bool,
 }
 

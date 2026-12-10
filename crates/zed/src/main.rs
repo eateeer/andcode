@@ -3,6 +3,7 @@
 
 mod reliability;
 mod watcher_debug;
+mod welcome_window;
 mod zed;
 
 // Ensure the binary name stays in sync with APP_NAME so that the paths used
@@ -43,7 +44,6 @@ use gpui::{
 
 use gpui_tokio::Tokio;
 use language::LanguageRegistry;
-use onboarding::{FIRST_OPEN, show_onboarding_view};
 use project_panel::ProjectPanel;
 use prompt_store::PromptBuilder;
 use remote::RemoteConnectionOptions;
@@ -1897,7 +1897,10 @@ pub(crate) async fn restore_or_create_workspace(
     app_state: Arc<AppState>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let kvp = cx.update(|cx| KeyValueStore::global(cx));
+    let startup = cx.update(|cx| WorkspaceSettings::get_global(cx).restore_on_startup);
+    if startup == workspace::RestoreOnStartupBehavior::Launchpad {
+        return welcome_window::open(app_state, cx).await;
+    }
     if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
         let mut error_count = 0;
         for multi_workspace in multi_workspaces {
@@ -1989,45 +1992,22 @@ pub(crate) async fn restore_or_create_workspace(
         // stays 0 and the toast fallback above does not trigger. Without this
         // check, Zed would exit silently.
         if cx.update(|cx| cx.windows().is_empty()) {
-            cx.update(|cx| {
-                workspace::open_new(
-                    Default::default(),
-                    app_state.clone(),
-                    cx,
-                    |workspace, window, cx| {
-                        let restore_on_startup =
-                            WorkspaceSettings::get_global(cx).restore_on_startup;
-                        match restore_on_startup {
-                            workspace::RestoreOnStartupBehavior::Launchpad => {}
-                            _ => {
-                                Editor::new_file(workspace, &Default::default(), window, cx);
-                            }
-                        }
-                    },
-                )
-            })
-            .await?;
+            return welcome_window::open(app_state, cx).await;
         }
-    } else if matches!(kvp.read_kvp(FIRST_OPEN), Ok(None)) {
-        cx.update(|cx| show_onboarding_view(app_state, cx)).await?;
-    } else {
+    } else if startup == workspace::RestoreOnStartupBehavior::EmptyTab {
         cx.update(|cx| {
             workspace::open_new(
                 Default::default(),
                 app_state,
                 cx,
                 |workspace, window, cx| {
-                    let restore_on_startup = WorkspaceSettings::get_global(cx).restore_on_startup;
-                    match restore_on_startup {
-                        workspace::RestoreOnStartupBehavior::Launchpad => {}
-                        _ => {
-                            Editor::new_file(workspace, &Default::default(), window, cx);
-                        }
-                    }
+                    Editor::new_file(workspace, &Default::default(), window, cx);
                 },
             )
         })
         .await?;
+    } else {
+        return welcome_window::open(app_state, cx).await;
     }
 
     Ok(())

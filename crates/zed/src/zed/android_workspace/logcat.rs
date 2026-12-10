@@ -112,7 +112,7 @@ fn button(label: &'static str, icon: IconName) -> IconButton {
         .tooltip(Tooltip::text(label))
         .icon_size(IconSize::Small)
         .icon_color(Color::Muted)
-        .selected_style(ButtonStyle::Tinted(ui::TintColor::Accent))
+        .selected_style(ButtonStyle::Tinted(ui::TintColor::Selected))
 }
 
 struct Tab {
@@ -290,12 +290,12 @@ impl Render for LogcatPanel {
             .bg(colors.editor_background)
             .child(
                 h_flex()
-                    .h(px(29.))
+                    .h(px(32.))
                     .flex_none()
                     .px_2()
                     .gap_1()
                     .border_b_1()
-                    .border_color(colors.border)
+                    .border_color(colors.border_variant)
                     .child(
                         div().mr_2().child(
                             Label::new("Logcat")
@@ -314,11 +314,14 @@ impl Render for LogcatPanel {
                                     .flex_none()
                                     .px_2()
                                     .h(px(24.))
+                                    .border_1()
+                                    .border_color(gpui::transparent_black())
                                     .rounded_sm()
                                     .gap_1()
                                     .cursor_pointer()
                                     .when(index == self.active, |tab| {
-                                        tab.bg(colors.element_selected)
+                                        tab.bg(colors.elevated_surface_background)
+                                            .border_color(colors.border)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.active = index;
@@ -1133,7 +1136,7 @@ impl Render for LogView {
         let filter = h_flex()
             .flex_1()
             .min_w_0()
-            .h(px(27.))
+            .h(px(30.))
             .px_1()
             .gap_1()
             .border_1()
@@ -1175,16 +1178,18 @@ impl Render for LogView {
             .overflow_hidden()
             .border_1()
             .rounded_sm()
-            .border_color(colors.border_focused)
+            .h(px(30.))
+            .bg(colors.elevated_surface_background)
+            .border_color(colors.border)
             .child(self.device_menu(cx));
         let header = h_flex()
             .w_full()
             .flex_none()
-            .h(px(44.))
+            .h(px(48.))
             .px_2()
             .gap_2()
             .border_b_1()
-            .border_color(colors.border)
+            .border_color(colors.border_variant)
             .child(selector)
             .child(filter)
             .child(
@@ -1233,7 +1238,7 @@ impl Render for LogView {
             .pt_1()
             .gap(px(1.))
             .border_r_1()
-            .border_color(colors.border)
+            .border_color(colors.border_variant)
             .child(
                 button("Clear Logcat", IconName::Trash).on_click(cx.listener(|this, _, _, cx| {
                     this.clear();

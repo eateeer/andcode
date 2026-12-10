@@ -10,6 +10,8 @@
 //!
 //! Most of the interesting work happens at the local layer, as bulk of the complexity is with managing the lifecycle of language servers. The actual implementation of the LSP protocol is handled by [`lsp`] crate.
 pub mod clangd_ext;
+mod kotlin_import_cache;
+pub mod kotlin_usage_lens;
 pub mod code_lens;
 mod document_colors;
 mod document_links;
@@ -616,6 +618,7 @@ impl LocalLspStore {
         });
 
         let startup = {
+            let worktree = worktree_handle.downgrade();
             let server_name = adapter.name.0.clone();
             let delegate = delegate as Arc<dyn LspAdapterDelegate>;
             let key = key.clone();
@@ -662,6 +665,10 @@ impl LocalLspStore {
                         _ => {}
                     }
 
+                    let kotlin_import = kotlin_import_cache::Session::prepare(
+                        &language_server, delegate.worktree_root_path(), &mut initialization_options, cx,
+                    ).await;
+
                     let initialization_params = cx.update(|cx| {
                         let mut params = language_server.default_initialize_params(
                             pull_diagnostics,
@@ -677,6 +684,7 @@ impl LocalLspStore {
                         &language_server,
                         delegate.clone(),
                         adapter.clone(),
+                        kotlin_import.as_ref().is_some_and(|session| session.restored()),
                     );
 
                     let did_change_configuration_params = lsp::DidChangeConfigurationParams {
@@ -709,12 +717,15 @@ impl LocalLspStore {
                         did_change_configuration_params,
                     )?;
 
-                    anyhow::Ok(language_server)
+                    let import_task = kotlin_import.map(|session| {
+                        session.observe(&language_server, worktree, lsp_store.clone(), worktree_id, cx)
+                    });
+                    anyhow::Ok((language_server, import_task))
                 }
                 .await;
 
                 match result {
-                    Ok(server) => {
+                    Ok((server, import_task)) => {
                         lsp_store
                             .update(cx, |lsp_store, cx| {
                                 lsp_store.insert_newly_running_language_server(
@@ -724,6 +735,7 @@ impl LocalLspStore {
                                     key,
                                     language_name,
                                     pending_workspace_folders,
+                                    import_task,
                                     cx,
                                 );
                             })
@@ -954,6 +966,7 @@ impl LocalLspStore {
         language_server: &LanguageServer,
         delegate: Arc<dyn LspAdapterDelegate>,
         adapter: Arc<CachedLspAdapter>,
+        restoring_kotlin_workspace: bool,
     ) {
         let name = language_server.name();
         let server_id = language_server.server_id();
@@ -1349,7 +1362,15 @@ impl LocalLspStore {
         language_server
             .on_notification::<lsp::notification::Progress, _>({
                 let this = lsp_store.clone();
-                move |params, cx| {
+                move |mut params, cx| {
+                    if restoring_kotlin_workspace
+                        && let lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::Begin(begin)) =
+                            &mut params.value
+                        && begin.title == "Importing"
+                    {
+                        begin.title = "Restoring Kotlin workspace".into();
+                    }
+
                     if let Some(this) = this.upgrade() {
                         this.update(cx, |this, cx| {
                             this.on_lsp_progress(
@@ -2922,7 +2943,9 @@ impl LocalLspStore {
                 }
             }
             LspAction::CodeLens(lens) => {
-                if !action.resolved && can_resolve {
+                if !action.resolved && can_resolve && kotlin_usage_lens::is_usage_lens(lens) {
+                    kotlin_usage_lens::resolve(lang_server, lens, request_timeout).await?;
+                } else if !action.resolved && can_resolve {
                     *lens = lang_server
                         .request::<lsp::request::CodeLensResolve>(lens.clone(), request_timeout)
                         .await
@@ -7078,6 +7101,36 @@ impl LspStore {
                 },
                 cx,
             ),
+            LspAction::CodeLens(lens) if kotlin_usage_lens::is_usage_lens(lens) => {
+                // Resolve remote requests only against the buffer shared by the host.
+                if self.mode.is_local()
+                    && !buffer
+                        .read(cx)
+                        .file()
+                        .and_then(|file| file.as_local())
+                        .and_then(|file| lsp::Uri::from_file_path(file.abs_path(cx)).ok())
+                        .is_some_and(|uri| {
+                            lens.data
+                                .as_ref()
+                                .and_then(|data| data["andcodeKotlinUsageUri"].as_str())
+                                == Some(uri.as_str())
+                        })
+                {
+                    return false;
+                }
+                self.text_document_capability_matches_for_server(
+                    buffer,
+                    action.server_id,
+                    "textDocument/references",
+                    |caps| {
+                        !matches!(
+                            caps.server_capabilities.references_provider,
+                            None | Some(lsp::OneOf::Left(false))
+                        )
+                    },
+                    cx,
+                )
+            }
             LspAction::CodeLens(_) => self.text_document_capability_matches_for_server(
                 buffer,
                 action.server_id,
@@ -8086,6 +8139,9 @@ impl LspStore {
                     return Ok(None);
                 };
 
+                if responses.payload.is_empty() {
+                    return Ok(None);
+                }
                 let locations = join_all(responses.payload.into_iter().map(|lsp_response| {
                     GetReferences { position }.response_from_proto(
                         lsp_response.response,
@@ -8111,9 +8167,13 @@ impl LspStore {
                 cx,
             );
             cx.background_spawn(async move {
+                // A missing or failed provider cannot establish that a declaration has no callers.
+                let responses = references_task.await;
+                if responses.is_empty() {
+                    return Ok(None);
+                }
                 Ok(Some(
-                    references_task
-                        .await
+                    responses
                         .into_iter()
                         .flat_map(|(_, references)| references)
                         .dedup()
@@ -12693,7 +12753,16 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) {
         if let Some(status) = self.language_server_statuses.get_mut(&language_server_id) {
+            let started_indexing = status.name.0.as_ref() == "kotlin-lsp"
+                && kotlin_usage_lens::is_index_work(&progress)
+                && !status
+                    .pending_work
+                    .values()
+                    .any(kotlin_usage_lens::is_index_work);
             status.pending_work.insert(token.clone(), progress.clone());
+            if started_indexing {
+                self.refresh_code_lens(Some(language_server_id), cx);
+            }
             cx.notify();
         }
         cx.emit(LspStoreEvent::LanguageServerUpdate {
@@ -12769,10 +12838,21 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) {
         if let Some(status) = self.language_server_statuses.get_mut(&language_server_id) {
-            let refresh_inlay_hints = status
-                .pending_work
-                .remove(&token)
+            let finished = status.pending_work.remove(&token);
+            let refresh_inlay_hints = finished
+                .as_ref()
                 .is_some_and(|work| !work.is_disk_based_diagnostics_progress);
+            let kotlin_index_ready = status.name.0.as_ref() == "kotlin-lsp"
+                && finished
+                    .as_ref()
+                    .is_some_and(kotlin_usage_lens::is_index_work)
+                && !status
+                    .pending_work
+                    .values()
+                    .any(kotlin_usage_lens::is_index_work);
+            if kotlin_index_ready {
+                self.refresh_code_lens(Some(language_server_id), cx);
+            }
             if refresh_inlay_hints {
                 self.refresh_inlay_hints_on_work_end(language_server_id, cx);
             }
@@ -13603,6 +13683,26 @@ impl LspStore {
         self.shutdown_all_language_servers(cx).detach();
     }
 
+    /// Finish writing local Android project models before the short application quit deadline.
+    pub fn shutdown_android_importers(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let Some(local) = self.as_local() else {
+            return Task::ready(());
+        };
+        let ids: HashSet<_> = local
+            .language_server_ids
+            .iter()
+            .filter(|(seed, _)| matches!(seed.name.0.as_ref(), "jdtls" | "kotlin-lsp"))
+            .map(|(_, state)| state.id)
+            .collect();
+        let stops: Vec<_> = ids
+            .into_iter()
+            .map(|id| self.stop_local_language_server(id, cx))
+            .collect();
+        cx.background_spawn(async move {
+            join_all(stops).await;
+        })
+    }
+
     pub fn shutdown_all_language_servers(&mut self, cx: &mut Context<Self>) -> Task<()> {
         if let Some((client, project_id)) = self.upstream_client() {
             let request = client.request(proto::StopLanguageServers {
@@ -13633,6 +13733,34 @@ impl LspStore {
                 futures::future::join_all(tasks).await;
             })
         }
+    }
+
+    /// Recreate matching running or starting servers, including servers warmed before opening a buffer.
+    pub fn refresh_worktree_language_server(
+        &mut self,
+        worktree_id: WorktreeId,
+        name: &LanguageServerName,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(local) = self.as_local() else { return };
+        let servers: HashSet<_> = local
+            .language_server_ids
+            .iter()
+            .filter(|(seed, _)| seed.worktree_id == worktree_id && &seed.name == name)
+            .map(|(_, state)| LanguageServerSelector::Id(state.id))
+            .collect();
+        if servers.is_empty() {
+            return;
+        }
+        let (_, stopped) = self.stop_local_language_servers_for_buffers(&[], servers, cx);
+        cx.spawn(async move |store, cx| {
+            stopped.await;
+            // Reconcile current open buffers and warm sources after shutdown, using the latest selection.
+            store
+                .update(cx, |store, cx| store.refresh_server_tree(cx))
+                .log_err();
+        })
+        .detach();
     }
 
     pub fn restart_all_language_servers(&mut self, cx: &mut Context<Self>) {
@@ -14098,6 +14226,7 @@ impl LspStore {
         key: LanguageServerSeed,
         language_name: LanguageName,
         workspace_folders: Arc<Mutex<BTreeSet<Uri>>>,
+        kotlin_import: Option<Task<()>>,
         cx: &mut Context<Self>,
     ) {
         let Some(local) = self.as_local_mut() else {
@@ -14137,6 +14266,7 @@ impl LspStore {
         local.language_servers.insert(
             server_id,
             LanguageServerState::Running {
+                _kotlin_import: kotlin_import,
                 workspace_diagnostics_refresh_tasks,
                 adapter: adapter.clone(),
                 server: language_server.clone(),
@@ -17237,6 +17367,8 @@ pub enum LanguageServerState {
     },
 
     Running {
+        /// Retain the restored Kotlin model and its change subscription for this server only.
+        _kotlin_import: Option<Task<()>>,
         adapter: Arc<CachedLspAdapter>,
         server: Arc<LanguageServer>,
         simulate_disk_based_diagnostics_completion: Option<Task<()>>,

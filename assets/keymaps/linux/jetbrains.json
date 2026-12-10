@@ -1,12 +1,15 @@
 [
   {
+    "context": "!android_workspace",
+    "bindings": { "ctrl-f2": "debugger::Stop" },
+  },
+  {
     "bindings": {
       "ctrl-alt-s": "zed::OpenSettings",
       "ctrl-{": "pane::ActivatePreviousItem",
       "ctrl-}": "pane::ActivateNextItem",
       "shift-escape": null, // Unmap workspace::zoom
       "ctrl-~": "git::Branch",
-      "ctrl-f2": "debugger::Stop",
       "f6": "debugger::Pause",
       "f7": "debugger::StepInto",
       "f8": "debugger::StepOver",
@@ -234,6 +237,9 @@
   },
   {
     "context": "android_workspace || (android_workspace > Editor) || (android_workspace > ProjectPanel)",
-    "bindings": { "shift-f10": "android::Run" },
+    "bindings": {
+      "shift-f10": "android::Run",
+      "ctrl-f2": "android::Stop",
+    },
   },
 ]

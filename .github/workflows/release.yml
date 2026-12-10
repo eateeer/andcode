@@ -1110,8 +1110,15 @@ jobs:
         tag="$GITHUB_REF_NAME"
         flags=(--verify-tag)
         if [[ "$CHANNEL" == nightly ]]; then
-            tag="nightly-$GITHUB_SHA"
-            flags=(--target "$GITHUB_SHA" --prerelease)
+            # A failed-job retry can reuse artifacts built before a newer nightly was published.
+            current=$(bash script/andcode-nightly-version "$NIGHTLY_REVISION")
+            if [[ "$current" == published ]]; then exit 0; fi
+            if [[ "$current" != "$NIGHTLY_VERSION" ]]; then
+                echo "Nightly version changed. Re-run all jobs to rebuild the disk images." >&2
+                exit 1
+            fi
+            tag="nightly-$NIGHTLY_REVISION"
+            flags=(--target "$NIGHTLY_REVISION" --prerelease)
         elif [[ "$CHANNEL" == preview ]]; then
             flags+=(--prerelease)
         fi
@@ -1125,7 +1132,7 @@ jobs:
         fi
         gh release upload "$tag" "${assets[@]}" --clobber
         if [[ "$CHANNEL" == nightly ]]; then
-            gh release edit "$tag" --draft=false
+            gh release edit "$tag" --title "Andcode Nightly $NIGHTLY_VERSION" --draft=false
         fi
       env:
         CHANNEL: ${{ endsWith(github.ref_name, '-pre') && 'preview' || 'stable' }}

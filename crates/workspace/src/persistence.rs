@@ -2208,13 +2208,13 @@ impl WorkspaceDb {
             }
         }
 
-        futures::future::join_all(
+        futures::future::try_join_all(
             workspace_ids
                 .iter()
                 .copied()
                 .map(|workspace_id| self.delete_workspace_by_id(workspace_id)),
         )
-        .await;
+        .await?;
 
         Ok(workspace_ids)
     }
