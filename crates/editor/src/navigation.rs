@@ -1364,7 +1364,7 @@ impl Editor {
         &mut self,
         project: &Entity<Project>,
         cx: &mut Context<Self>,
-    ) -> Option<Task<Result<Vec<Location>>>> {
+    ) -> Option<Task<Result<Option<Vec<Location>>>>> {
         let position = self.selections.newest_anchor().head();
         let (buffer, head) = self
             .buffer
@@ -1374,25 +1374,29 @@ impl Editor {
         let version = buffer.read(cx).version();
         let references = project.update(cx, |project, cx| project.references(&buffer, head, cx));
         Some(cx.spawn(async move |editor, cx| {
-            let Some(mut locations) = references.await? else {
-                return Ok(Vec::new());
-            };
+            let mut result = references.await;
             if let Some(declaration) = declaration {
                 let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
-                let offset = head.to_offset(&snapshot);
-                let mut seen = HashSet::default();
-                locations.retain(|location| {
-                    (location.buffer != buffer
-                        || !location.range.to_offset(&snapshot).contains(&offset))
-                        && seen.insert(location.clone())
-                });
+                if let Ok(Some(locations)) = &mut result {
+                    let offset = head.to_offset(&snapshot);
+                    let mut seen = HashSet::default();
+                    locations.retain(|location| {
+                        (location.buffer != buffer
+                            || !location.range.to_offset(&snapshot).contains(&offset))
+                            && seen.insert(location.clone())
+                    });
+                }
                 if !snapshot.version().changed_since(&version) {
+                    let count = match &result {
+                        Ok(Some(locations)) => Some(locations.len()),
+                        _ => None,
+                    };
                     editor.update(cx, |editor, cx| {
-                        editor.record_usage_count(declaration.range.start, locations.len(), cx);
+                        editor.record_usage_count(declaration.range.start, count, cx);
                     })?;
                 }
             }
-            Ok(locations)
+            result
         }))
     }
 
@@ -1449,7 +1453,9 @@ impl Editor {
                 }
             });
 
-            let locations = references.await?;
+            let Some(locations) = references.await? else {
+                return Ok(Navigated::No);
+            };
             let mut locations = cx.update(|_, cx| {
                 locations
                     .into_iter()

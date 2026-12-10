@@ -272,7 +272,7 @@ async fn run_picker_matches(
             (kind.run_query(editor, project, cx), declaration)
         })
         .ok()?;
-    let mut locations = match query?.await {
+    let locations = match query?.await {
         Ok(locations) => locations,
         Err(error) => {
             log::error!("LSP {kind:?} query failed: {error:#}");
@@ -282,24 +282,28 @@ async fn run_picker_matches(
             if declaration.is_none() {
                 return None;
             }
-            Vec::new()
+            None
         }
     };
-    let mut kind = kind;
-    if locations.is_empty()
-        && let Some(declaration) = declaration
-    {
-        kind = LspPickerKind::TextMatches;
-        locations = match android_source_matches(declaration, project, cx).await {
-            Ok(locations) => locations,
-            Err(error) => {
-                workspace
-                    .update(cx, |workspace, cx| workspace.show_error(error, cx))
-                    .log_err();
+    let (kind, locations) = match locations {
+        Some(locations) => (kind, locations),
+        None => {
+            let Some(declaration) = declaration else {
+                show_no_results_toast(workspace, "Usages unavailable", cx);
                 return None;
-            }
-        };
-    }
+            };
+            let locations = match android_source_matches(declaration, project, cx).await {
+                Ok(locations) => locations,
+                Err(error) => {
+                    workspace
+                        .update(cx, |workspace, cx| workspace.show_error(error, cx))
+                        .log_err();
+                    return None;
+                }
+            };
+            (LspPickerKind::TextMatches, locations)
+        }
+    };
     editor
         .update(cx, |_, cx| (kind, build_location_matches(&locations, cx)))
         .ok()
@@ -307,18 +311,14 @@ async fn run_picker_matches(
 
 fn show_no_results_toast(
     workspace: &WeakEntity<Workspace>,
-    kind: LspPickerKind,
+    message: &'static str,
     cx: &mut AsyncWindowContext,
 ) {
     workspace
         .update(cx, |workspace, cx| {
             struct NoLspResults;
             workspace.show_toast(
-                Toast::new(
-                    NotificationId::unique::<NoLspResults>(),
-                    kind.empty_message(),
-                )
-                .autohide(),
+                Toast::new(NotificationId::unique::<NoLspResults>(), message).autohide(),
                 cx,
             );
         })
@@ -328,7 +328,7 @@ fn show_no_results_toast(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LspPickerKind {
     References,
-    /// Whole-word source matches shown after a declaration has no indexed references.
+    /// Whole-word source matches shown when semantic references are unavailable.
     TextMatches,
     Definition,
     Declaration,
@@ -373,10 +373,10 @@ impl LspPickerKind {
         editor: &mut Editor,
         project: &Entity<Project>,
         cx: &mut Context<Editor>,
-    ) -> Option<Task<anyhow::Result<Vec<Location>>>> {
-        match self {
-            LspPickerKind::TextMatches => None, // A result of the references query.
-            LspPickerKind::References => editor.find_all_references_locations(project, cx),
+    ) -> Option<Task<anyhow::Result<Option<Vec<Location>>>>> {
+        let query = match self {
+            LspPickerKind::TextMatches => return None,
+            LspPickerKind::References => return editor.find_all_references_locations(project, cx),
             LspPickerKind::Definition => {
                 editor.definition_locations_of_kind(GotoDefinitionKind::Symbol, cx)
             }
@@ -389,7 +389,8 @@ impl LspPickerKind {
             LspPickerKind::TypeDefinition => {
                 editor.definition_locations_of_kind(GotoDefinitionKind::Type, cx)
             }
-        }
+        }?;
+        Some(cx.spawn(async move |_, _| query.await.map(Some)))
     }
 }
 
@@ -460,7 +461,12 @@ impl LspLocationsPicker {
             }
 
             if matches.is_empty() {
-                show_no_results_toast(&workspace, invoked_kind, cx);
+                let message = if kind == LspPickerKind::TextMatches {
+                    "Usages unavailable; no text matches found"
+                } else {
+                    invoked_kind.empty_message()
+                };
+                show_no_results_toast(&workspace, message, cx);
                 return;
             }
 
@@ -1340,14 +1346,26 @@ fn mainˇ() {}",
         );
         cx.lsp
             .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
-                assert_eq!(
-                    params.text_document_position.position,
-                    lsp::Position::new(0, 12)
-                );
                 Ok(Some(references(
                     params.text_document_position.text_document.uri,
                     &[(0, 7, 23)],
                 )))
+            });
+        let modifiers = cx.read(Modifiers::secondary_key);
+        cx.simulate_click(position, modifiers);
+        cx.run_until_parked();
+        assert!(
+            active_picker(&mut cx).is_none(),
+            "zero usages must not fall back to text matches"
+        );
+        cx.set_selections_state("struct ImmAudioPlayback;\nfn mainˇ() {}");
+        cx.lsp
+            .set_request_handler::<lsp::request::References, _, _>(async move |params, _| {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(0, 12)
+                );
+                anyhow::bail!("Index unavailable")
             });
 
         let modifiers = cx.read(Modifiers::secondary_key);

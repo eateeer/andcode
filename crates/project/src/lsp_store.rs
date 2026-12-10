@@ -8126,6 +8126,25 @@ impl LspStore {
         position: PointUtf16,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<Location>>>> {
+        if self.as_local().is_some_and(|local| {
+            buffer.update(cx, |buffer, cx| {
+                local
+                    .language_servers_for_buffer(buffer, cx)
+                    .any(|(_, server)| {
+                        self.language_server_statuses
+                            .get(&server.server_id())
+                            .is_some_and(|status| {
+                                status.name.0.as_ref() == "kotlin-lsp"
+                                    && status
+                                        .pending_work
+                                        .values()
+                                        .any(kotlin_usage_lens::is_index_work)
+                            })
+                    })
+            })
+        }) {
+            return Task::ready(Ok(None));
+        }
         if let Some((upstream_client, project_id)) = self.upstream_client() {
             let request = GetReferences { position };
             if !self.is_capable_for_proto_request(buffer, &request, cx) {

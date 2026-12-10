@@ -47,6 +47,36 @@ fn usage_title(count: usize) -> SharedString {
     }
 }
 
+fn is_override_declaration(
+    buffer: &language::BufferSnapshot,
+    range: std::ops::Range<text::Anchor>,
+) -> bool {
+    let mut node = buffer.syntax_ancestor(range);
+    while let Some(current) = node {
+        if matches!(
+            current.kind(),
+            "function_declaration" | "method_declaration" | "property_declaration"
+        ) {
+            let mut cursor = current.walk();
+            return current.named_children(&mut cursor).any(|child| {
+                if child.kind() != "modifiers" {
+                    return false;
+                }
+                let modifiers: String = buffer.text_for_range(child.byte_range()).collect();
+                modifiers
+                    .split(|character: char| {
+                        !(character.is_alphanumeric() || matches!(character, '_' | '@' | '.'))
+                    })
+                    .any(|modifier| {
+                        matches!(modifier, "override" | "@Override" | "@java.lang.Override")
+                    })
+            });
+        }
+        node = current.parent();
+    }
+    false
+}
+
 #[derive(Clone, Debug)]
 struct CodeLensLine {
     position: Anchor,
@@ -75,8 +105,9 @@ pub(super) struct CodeLensBlock {
 pub(super) struct CodeLensState {
     pub(super) blocks: HashMap<BufferId, Vec<CodeLensBlock>>,
     actions: HashMap<BufferId, CodeLensActions>,
-    /// Explicit reference lookups take precedence over older server-provided counts.
-    usage_counts: HashMap<text::Anchor, usize>,
+    /// Explicit reference lookups take precedence over older server-provided counts;
+    /// a stored `None` means the last lookup could not establish a count.
+    usage_counts: HashMap<text::Anchor, Option<usize>>,
     resolve_task: Task<()>,
 }
 
@@ -380,6 +411,7 @@ impl Editor {
                                         | "constant_declaration"
                                 )
                             }))
+                    && !is_override_declaration(buffer, action.range.clone())
                     && let Some(end) = snapshot.anchor_in_excerpt(action.range.end)
                 {
                     unused_names.push(position..end);
@@ -456,8 +488,9 @@ impl Editor {
                 if let Some(position) = snapshot.anchor_in_excerpt(name.start)
                     && (count.is_some() || !server_rows.contains(&position.to_point(snapshot).row))
                 {
-                    if count == Some(&0)
+                    if count == Some(&Some(0))
                         && is_member
+                        && !is_override_declaration(buffer, name.clone())
                         && let Some(end) = snapshot.anchor_in_excerpt(name.end)
                     {
                         unused_names.push(position..end);
@@ -465,9 +498,11 @@ impl Editor {
                     all_lenses.push((
                         position,
                         CodeLensItem {
-                            title: Some(
-                                count.map_or_else(|| "Usages".into(), |count| usage_title(*count)),
-                            ),
+                            title: Some(match count {
+                                Some(Some(count)) => usage_title(*count),
+                                Some(None) => "Usages unavailable".into(),
+                                None => "Usages".into(),
+                            }),
                             action: LensAction::Usages(position),
                         },
                     ));
@@ -604,7 +639,7 @@ impl Editor {
     pub(super) fn record_usage_count(
         &mut self,
         name: text::Anchor,
-        count: usize,
+        count: Option<usize>,
         cx: &mut Context<Self>,
     ) {
         let Some(state) = self.code_lens.as_mut() else {
@@ -1167,9 +1202,9 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(unavailable.is_empty());
+        assert!(unavailable.is_none());
         cx.editor(|editor, _, cx| {
-            assert!(code_lens_assertion_text(editor, cx).contains("Lenses: Usages\n"));
+            assert!(code_lens_assertion_text(editor, cx).contains("Lenses: Usages unavailable\n"));
             assert!(
                 editor
                     .text_highlights(super::HighlightKey::UnusedDeclaration, cx)
@@ -1209,7 +1244,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(locations.len(), count as usize);
+            assert_eq!(locations.unwrap().len(), count as usize);
             cx.editor(|editor, _, cx| {
                 assert!(
                     code_lens_assertion_text(editor, cx).contains(&format!("Lenses: {label}\n"))
